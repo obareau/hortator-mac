@@ -182,7 +182,9 @@ struct Source {
 /// Les trois jeux USR, et leur écriture dans la machine. Fil principal.
 final class SampleBank {
     private(set) var sets: [[Sample]] = [[], [], []]
-    private var past: [(set: Int, slots: [Sample], loop: Bool)] = []
+    /// Un changement à défaire : les jeux d'avant, la piste (REJOUER), et ce qu'un projet ouvert a remplacé.
+    private struct Step { var sets: [(Int, [Sample])], loop = false, back: ((@escaping (Bool) -> Void) -> Void)? = nil }
+    private var past: [Step] = []
     private(set) var busy = false
     var onChange: (() -> Void)?
     private let work = DispatchQueue(label: "hortator.samples", qos: .userInitiated)
@@ -196,11 +198,25 @@ final class SampleBank {
     var canUndo: Bool { !past.isEmpty && !busy }
     func undo() { 
         guard canUndo, let was = past.last else { return }
-        put(was.set, was.slots, remember: false) { e in
-            guard e == nil else { return }
-            self.past.removeLast()
-            if was.loop { _ = hm_loop_undo() }
+        func sets(_ i: Int) {
+            guard i < was.sets.count else { past.removeLast(); if was.loop { _ = hm_loop_undo() }; return }
+            put(was.sets[i].0, was.sets[i].1, remember: false) { if $0 == nil { sets(i + 1) } }
         }
+        guard let back = was.back else { return sets(0) }
+        back { if $0 { sets(0) } }
+    }
+    /// Remplace plusieurs jeux d'un coup, à la suite d'un projet ouvert ; `back` rend le projet d'avant.
+    func replace(_ new: [(Int, [Sample])], back: @escaping (@escaping (Bool) -> Void) -> Void, _ done: @escaping (String?) -> Void) {
+        var was: [(Int, [Sample])] = []
+        func next(_ i: Int) {
+            guard i < new.count else { past.append(Step(sets: was, back: back)); return done(nil) }
+            let old = sets[new[i].0]
+            put(new[i].0, new[i].1, remember: false) { e in
+                if let e { self.past.append(Step(sets: was, back: back)); return done(e) }
+                was.append((new[i].0, old)); next(i + 1)
+            }
+        }
+        next(0)
     }
     /// La dernière écriture a aussi changé la piste : l'annulation la rendra.
     func markLoop() { if !past.isEmpty { past[past.count - 1].loop = true } }
@@ -225,7 +241,7 @@ final class SampleBank {
             t.invalidate()
             self.busy = false
             if r == 1 {
-                if remember { self.past.append((k, self.sets[k], false)) }
+                if remember { self.past.append(Step(sets: [(k, self.sets[k])])) }
                 self.sets[k] = slots
             }
             done?(r == 1 ? nil : late ? "La machine ne répond pas." : "La machine a refusé ce jeu.")

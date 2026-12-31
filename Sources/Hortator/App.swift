@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var window: NSWindow!, desk: Desk!
     private var view: PanelView { desk.machine }
     private var shelf: TakesView { desk.shelf }
-    private var lastFlush = 0.0
+    private var lastFlush = 0.0, waiting: [URL] = []
 
     func applicationDidFinishLaunching(_ n: Notification) {
         memory.boot()
@@ -40,7 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         midi.start()
         view.output = audio.label
         view.input = midi.label
+        if let u = waiting.first { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.openProject(u) } }
     }
+    /// Un double-clic dans le Finder ; au lancement, la machine n'est pas encore allumée.
+    func application(_ a: NSApplication, open urls: [URL]) {
+        guard let u = urls.first(where: ProjectsView.isProject) else { return }
+        if desk == nil { waiting = [u] } else { openProject(u) }
+    }
+    private func openProject(_ u: URL) { shelf.drawer = .projects; shelf.projects.open(u, in: shelf.projects.slot, choose: true) }
 
     private func housekeeping() {
         let now = CACurrentMediaTime()
@@ -53,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowDidResignKey(_ n: Notification) { view.releaseAll() }
-    func windowDidBecomeKey(_ n: Notification) { shelf.reload() }     // des fichiers ont pu bouger dans le Finder
+    func windowDidBecomeKey(_ n: Notification) { shelf.reload(); shelf.projects.reload() }     // des fichiers ont pu bouger dans le Finder
     /// Fermer la fenêtre, c'est quitter : la question se pose donc avant.
     func windowShouldClose(_ w: NSWindow) -> Bool { NSApp.terminate(nil); return false }
 
@@ -178,6 +185,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     // MARK: menus
 
     @objc func saveProject() { hm_save() }              // en lecture, la machine répond STOP TO SAVE
+    @objc func keepProject() { shelf.drawer = .projects; 
+        let s = Int(hm_state().loaded)
+        if s >= 0 { shelf.projects.keep(s) } else { SamplesView.alert("Ce motif n'est dans aucun projet.", "Enregistre-le d'abord sur la machine, avec sa touche SAVE.") }
+    }
+    @objc func chooseProject() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [UTType(filenameExtension: Project.type), .json].compactMap { $0 }
+        if FileManager.default.fileExists(atPath: Project.folder.path) { p.directoryURL = Project.folder }
+        if p.runModal() == .OK, let u = p.url { openProject(u) }
+    }
+    @objc func revealProjects() {
+        try? FileManager.default.createDirectory(at: Project.folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Project.folder)
+    }
     @objc func record() { shelf.recorder.toggle() }
     @objc func undo() { shelf.samples.bank.undo() }
     @objc func addSamples() {
@@ -201,7 +222,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func validateMenuItem(_ i: NSMenuItem) -> Bool {
         if i.action == #selector(toggleLegends) { i.state = view.showLegends ? .on : .off }
         if i.action == #selector(record) { i.title = shelf.recorder.state.phase == .idle ? "Enregistrer une prise" : "Arrêter la prise" }
-        if i.action == #selector(undo) { return shelf.samples.bank.canUndo }
+        if i.action == #selector(undo) { return shelf.samples.bank.canUndo && !shelf.projects.busy }
+        if i.action == #selector(chooseProject) || i.action == #selector(keepProject) { return !shelf.projects.busy && !shelf.samples.bank.busy }
         if i.action == #selector(addSamples) { return !shelf.samples.bank.busy }
         if i.action == #selector(saveProject) { return hm_state().loaded >= 0 }
         return true
@@ -222,11 +244,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = sub("Hortator", [item("À propos de Hortator", #selector(about)), .separator(),
                              item("Masquer Hortator", #selector(NSApplication.hide(_:)), "h", mine: false), .separator(),
                              item("Quitter Hortator", #selector(NSApplication.terminate(_:)), "q", mine: false)])
-        _ = sub("Machine", [item("Enregistrer le projet", #selector(saveProject), "s"), .separator(),
+        _ = sub("Machine", [item("Enregistrer le projet", #selector(saveProject), "s"),
+                            item("Garder le projet dans un fichier", #selector(keepProject), "S"),
+                            item("Ouvrir un projet…", #selector(chooseProject), "O"),
+                            item("Ouvrir le dossier des projets", #selector(revealProjects)), .separator(),
                             item("Enregistrer une prise", #selector(record), "r"),
                             item("Ouvrir le dossier des prises", #selector(revealTakes)), .separator(),
                             item("Ajouter des samples…", #selector(addSamples), "o"),
-                            item("Annuler le changement de samples", #selector(undo), "z"), .separator(),
+                            item("Annuler le dernier changement (samples, projet ouvert)", #selector(undo), "z"), .separator(),
                             item("Repères du clavier", #selector(toggleLegends), "k"),
                             item("Montrer le fichier mémoire", #selector(revealMemory))])
         sub("MIDI", []).delegate = target

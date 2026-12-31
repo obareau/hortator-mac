@@ -31,9 +31,14 @@ int eng_sample_write(uint32_t k, const uint8_t *img, uint32_t n);
 void eng_sample_assign(uint32_t k, uint32_t slot);
 int eng_loop(uint32_t set, uint32_t len, const int8_t *chop, const int8_t *micro);
 int eng_loop_undo(void);
+int eng_project_read(uint32_t s, uint8_t *rec, uint8_t *lk, uint8_t *var, uint32_t n[3]);
+int eng_project_write(uint32_t s, const uint8_t *rec, const uint8_t *lk, const uint8_t *var, const uint32_t n[3], int32_t load);
+int eng_project_info(const uint8_t *rec, const uint8_t *lk, const uint8_t *var, const uint32_t n[3], hm_info_t *o);
+int eng_project_same(const uint8_t *a, const uint8_t *b);
+void eng_slots(hm_slot_t o[4]);
 
 /* ---- la file des gestes : plusieurs fils écrivent (sous verrou), le fil audio lit */
-enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN, EV_LOOP, EV_UNLOOP };
+enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN, EV_LOOP, EV_UNLOOP, EV_READ, EV_WRITE };
 typedef struct { uint32_t kind, id; int32_t value; uint64_t time; } event_t;
 #define EVENTS 1024u
 static event_t ev[EVENTS];
@@ -184,6 +189,55 @@ bool hm_loop_write(uint32_t k, uint32_t n, const int8_t *chop, const int8_t *mic
 }
 bool hm_loop_undo(void) { return loop_push(EV_UNLOOP, 0, 0, 0, 0); }
 int hm_loop_result(void) { return atomic_load_explicit(&loop_result, memory_order_acquire); }
+/* ---- un projet : les trois blocs attendent ici */
+static uint32_t prj_rec[HM_RECORD / 4], prj_lk[HM_LOCKS / 4], prj_var[HM_VARS / 4], prj_n[3];
+static _Atomic int prj_result = 1;
+bool hm_project_read(uint32_t slot)
+{
+    os_unfair_lock_lock(&smp_lock);
+    bool ok = slot < 4u && atomic_load_explicit(&prj_result, memory_order_acquire) != 0;
+    if (ok) {
+        atomic_store_explicit(&prj_result, 0, memory_order_release);
+        push(EV_READ, slot, 0);
+    }
+    os_unfair_lock_unlock(&smp_lock);
+    return ok;
+}
+void hm_project_take(uint8_t *record, uint8_t *locks, uint8_t *vars, uint32_t n[3])
+{
+    memcpy(record, prj_rec, prj_n[0]);
+    memcpy(locks, prj_lk, prj_n[1]);
+    memcpy(vars, prj_var, prj_n[2]);
+    memcpy(n, prj_n, sizeof prj_n);
+}
+bool hm_project_write(uint32_t slot, const uint8_t *record, const uint8_t *locks, const uint8_t *vars, const uint32_t n[3], int32_t load)
+{
+    os_unfair_lock_lock(&smp_lock);
+    bool ok = slot < 4u && n[0] <= HM_RECORD && n[1] <= HM_LOCKS && n[2] <= HM_VARS && atomic_load_explicit(&prj_result, memory_order_acquire) != 0;
+    if (ok) {
+        memcpy(prj_rec, record, n[0]);
+        memcpy(prj_lk, locks, n[1]);
+        memcpy(prj_var, vars, n[2]);
+        memcpy(prj_n, n, sizeof prj_n);
+        atomic_store_explicit(&prj_result, 0, memory_order_release);
+        push(EV_WRITE, slot, load);
+    }
+    os_unfair_lock_unlock(&smp_lock);
+    return ok;
+}
+int hm_project_result(void) { return atomic_load_explicit(&prj_result, memory_order_acquire); }
+bool hm_project_info(const uint8_t *record, const uint8_t *locks, const uint8_t *vars, const uint32_t n[3], hm_info_t *info)
+{
+    uint32_t r[HM_RECORD / 4] = {0}, l[HM_LOCKS / 4] = {0}, v[HM_VARS / 4] = {0};     /* alignés */
+    if (n[0] != HM_RECORD || n[1] > HM_LOCKS || n[2] > HM_VARS)
+        return false;
+    memcpy(r, record, n[0]);
+    memcpy(l, locks, n[1]);
+    memcpy(v, vars, n[2]);
+    return eng_project_info((const uint8_t *)r, (const uint8_t *)l, (const uint8_t *)v, n, info) != 0;
+}
+bool hm_project_same(const uint8_t *a, const uint8_t *b) { return eng_project_same(a, b) != 0; }
+
 static void sample_step(uint32_t n)
 {
     if (!smp_wait)
@@ -219,6 +273,8 @@ static void take_events(uint32_t done)
         case EV_ASSIGN: eng_sample_assign(e.id, (uint32_t)e.value); break;
         case EV_LOOP: atomic_store_explicit(&loop_result, eng_loop(e.id, (uint32_t)e.value, loop_chop, loop_micro) ? 1 : -1, memory_order_release); break;
         case EV_UNLOOP: atomic_store_explicit(&loop_result, eng_loop_undo() ? 1 : -1, memory_order_release); break;
+        case EV_READ: atomic_store_explicit(&prj_result, eng_project_read(e.id, (uint8_t *)prj_rec, (uint8_t *)prj_lk, (uint8_t *)prj_var, prj_n), memory_order_release); break;
+        case EV_WRITE: atomic_store_explicit(&prj_result, eng_project_write(e.id, (uint8_t *)prj_rec, (uint8_t *)prj_lk, (uint8_t *)prj_var, prj_n, e.value), memory_order_release); break;
         case EV_CLOCK: eng_clock(e.value); break;
         }
     }
@@ -246,6 +302,7 @@ static uint16_t out_fb[HM_LCD * HM_LCD];
 static uint8_t out_flash[HM_FLASH];
 static bool out_flash_new;
 static hm_state_t out;
+static hm_slot_t out_slots[4];
 static float peak_l, peak_r, now_l, now_r;
 static bool fresh_frame;
 static uint32_t frame_no, unsaved_in, unsaved;
@@ -269,6 +326,7 @@ static void publish(void)       /* sous out_lock */
     }
     if (!unsaved_in) {          /* une somme de tout le projet : quelques fois par seconde suffisent */
         unsaved = eng_unsaved();
+        eng_slots(out_slots);
         unsaved_in = 16;
     }
     unsaved_in--;
@@ -338,6 +396,12 @@ hm_state_t hm_state(void)
     os_unfair_lock_unlock(&out_lock);
     s.midi_seen = atomic_load_explicit(&midi_seen, memory_order_relaxed);
     return s;
+}
+void hm_slots(hm_slot_t slots[4])
+{
+    os_unfair_lock_lock(&out_lock);
+    memcpy(slots, out_slots, sizeof out_slots);
+    os_unfair_lock_unlock(&out_lock);
 }
 void hm_screen(uint16_t *rgb565)
 {

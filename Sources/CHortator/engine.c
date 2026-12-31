@@ -2,6 +2,7 @@
 /* Le firmware Hortator d'origine, d'un seul tenant (comme son simulateur web), et ce que l'app doit y lire. */
 #include "version.h"
 #include "upstream/tests/sim_core.c"
+#include "include/CHortator.h"
 
 /* bits 0..3 : projets A..D modifiés et pas enregistrés ; bit 4 : motif joué hors de tout projet */
 uint32_t eng_unsaved(void)
@@ -165,5 +166,210 @@ int eng_loop_undo(void)
     return 1;
 }
 
+/* ---- un projet entier hors de la machine : son enregistrement, ses verrous et mouvements, ses variations, tels que
+ * l'éditeur web les sauvegarde (toujours ramenés à l'emplacement A, pour qu'un même contenu donne les mêmes octets) */
+static struct { project_t rec; lk_bank_t lk; var_bank_t var; } prj, prj_was;
+
+static int prj_busy(void) { return chain_busy() || cue.q_slot || cue.q_var || cue.now || cue.out || ui_locked(); }
+/* la table d'origine : quels jeux USR (bits 0..2) ce projet fait jouer */
+static uint32_t prj_sets(const project_t *q, const lk_bank_t *b)
+{
+    uint32_t k, i, m = 0;
+    for (k = 0; k < NTRK; k++) {
+        const int16_t *p = q->t[k].p;
+        if ((uint32_t)p[P_MODEL] % NMODELS == DM_SMPL && p[P_E4] >= (int)SMP_NSETS && p[P_E4] < (int)SMP_NSETS + 3)
+            m |= 1u << (p[P_E4] - (int)SMP_NSETS);
+        if (p[P_LSET] >= (int)SMP_NSETS && p[P_LSET] < (int)SMP_NSETS + 3)
+            m |= 1u << (p[P_LSET] - (int)SMP_NSETS);
+    }
+    for (i = 0; i < b->count && i < LK_MAX; i++) {
+        uint32_t id = b->key[i] & 127u, t = b->key[i] >> 13;
+        int v = b->val[i] - (int)SMP_NSETS;
+        if (v >= 0 && v < 3 && (id == P_LSET || (id == P_E4 && (uint32_t)q->t[t].p[P_MODEL] % NMODELS == DM_SMPL)))
+            m |= 1u << v;
+    }
+    return m;
+}
+/* prj scellé pour l'emplacement s */
+static void prj_seal(uint32_t s)
+{
+    if (prj.rec.lk_n)
+        lk_seal(&prj.lk, s);
+    else {
+        memset(&prj.lk, 0, sizeof prj.lk);
+        lk_seal(&prj.lk, s);
+    }
+    prj.rec.lk_link = proj_link(&prj.lk);
+    if (prj.rec.var_len) {
+        prj.var.slot = (uint8_t)s;
+        prj.rec.var_link = var_link_of(&prj.var);
+    } else
+        prj.rec.var_link = 0;
+    prj.rec.sum = proj_sum(&prj.rec);
+}
+/* l'emplacement s tel qu'on l'entend, modifications non enregistrées comprises ; la machine n'en est pas changée.
+ * n : les trois tailles. 1 fait, -1 refusé, -2 occupée, -3 emplacement vide */
+int eng_project_read(uint32_t s, uint8_t *rec, uint8_t *lk, uint8_t *var, uint32_t n[3])
+{
+    const var_bank_t *b = 0;
+    int r = 0, live;
+    uint8_t pd = proj_dirty, vd = var_dirty;
+    s &= 3u;
+    if (prj_busy())
+        return -2;
+    if (!proj_ok(&proj_slot[s]))
+        return -3;
+    live = (int32_t)s == proj_loaded();
+    if (live) {
+        prj_was.rec = proj_slot[s];
+        prj_was.lk = lk_slot[s];
+        prj_was.var = var_buf[var_play];
+        r = proj_writeback_g(1);
+    }
+    if (!r) {
+        prj.rec = proj_slot[s];
+        prj.lk = lk_slot[s];
+        memset(&prj.var, 0, sizeof prj.var);
+        if (prj.rec.var_len) {
+            b = var_who[var_play] == s + 1u ? &var_buf[var_play] : var_who[var_play ^ 1u] == s + 1u ? &var_buf[var_play ^ 1u] : proj_var_flash(s);
+            if (b)
+                memcpy(&prj.var, b, prj.rec.var_len);
+            else
+                prj.rec.var_len = 0;
+        }
+    }
+    if (live) {
+        proj_slot[s] = prj_was.rec;
+        lk_slot[s] = prj_was.lk;
+        var_buf[var_play] = prj_was.var;
+        proj_dirty = pd;
+        var_dirty = vd;
+    }
+    if (r)
+        return -1;
+    prj_seal(0);
+    n[0] = sizeof prj.rec;
+    n[1] = prj.rec.lk_n ? sizeof prj.lk : 0u;
+    n[2] = prj.rec.var_len;
+    memcpy(rec, &prj.rec, n[0]);
+    memcpy(lk, &prj.lk, n[1]);
+    memcpy(var, &prj.var, n[2]);
+    return 1;
+}
+/* les contrôles que fait la machine en recevant un projet de l'éditeur web (editor_backup.c edb_valid) ; ne lit aucun état */
+static int prj_valid(const project_t *q, uint32_t n, const lk_bank_t *b, uint32_t nl, const var_bank_t *v, uint32_t nv)
+{
+    if (n != sizeof *q || (q->magic != PROJ_MAGIC && q->magic != PROJ_MAGIC_VF) || q->size != n || q->sum != proj_sum(q) ||
+        (nl && nl != sizeof *b) || nv > VAR_BYTES || (nv && nv < 8u))
+        return 0;
+    return !q->lk_n == !nl && !q->var_len == !nv &&
+           (!nl || (b->slot < 4u && lk_valid(b, b->slot) && b->count == q->lk_n && proj_link(b) == q->lk_link)) &&
+           (!nv || (v->slot < 4u && q->var_len == nv && var_valid(v, v->slot, nv) && var_link_of(v) == q->var_link));
+}
+static void prj_load(uint32_t s)
+{
+    if ((int32_t)s == proj_loaded())
+        proj_load(s, 1);
+    else if (!slot_dirty(s))                /* un LOAD jetterait ses modifications : la machine demanderait */
+        proj_load_from(s);
+}
+/* dans l'emplacement s, puis load (-1 : rien) est chargé. n[0] = 0 : l'emplacement est vidé.
+ * 1 fait et chargé, 2 rangé seulement, -1 refusé (rien n'est changé), -2 occupée ou en lecture, -4 mémoire */
+int eng_project_write(uint32_t s, const uint8_t *rec, const uint8_t *lk, const uint8_t *var, const uint32_t n[3], int32_t load)
+{
+    uint32_t c;
+    s &= 3u;
+    if (transport_busy() || prj_busy())
+        return -2;
+    if (var_blocked || lk_blocked)
+        return -4;
+    if (n[0] > sizeof prj.rec || n[1] > sizeof prj.lk || n[2] > sizeof prj.var)
+        return -1;
+    memset(&prj, 0, sizeof prj);
+    memcpy(&prj.rec, rec, n[0]);
+    memcpy(&prj.lk, lk, n[1]);
+    memcpy(&prj.var, var, n[2]);
+    if (n[0] && !prj_valid(&prj.rec, n[0], &prj.lk, n[1], &prj.var, n[2]))
+        return -1;
+    cue_cancel();
+    if (n[0]) {
+        prj_seal(s);
+        if ((prj.rec.var_len && var_write(s, &prj.var)) || st_save(OBJ_LOCKS0 + s, &prj.lk, sizeof prj.lk) ||
+            st_save(OBJ_PROJECT0 + s, &prj.rec, sizeof prj.rec)) {
+            project_discard(s);
+            return -4;
+        }
+    } else
+        for (c = 0; c < 2u; c++)
+            st_erase(st_sector(OBJ_PROJECT0 + s, c));
+    project_discard(s);                     /* la mémoire vive de s : ce que la flash a maintenant */
+    if ((int32_t)s == proj_loaded())        /* il jouait : son contenu neuf d'abord, sinon le départ vers un autre y recopierait l'ancien */
+        proj_load(s, 1);
+    if (load >= 0 && load < 4 && load != proj_loaded())
+        prj_load((uint32_t)load);
+    ui.force = 1;
+    if (load < 0 || proj_loaded() != load)
+        return 2;
+    lastp.set = 1;                          /* le prochain allumage le chargera, comme après un SAVE */
+    lastp.slot = (uint8_t)load;
+    settings_save();
+    return 1;
+}
+/* ce qu'on peut en dire sans le charger ; appelable de n'importe quel fil */
+int eng_project_info(const uint8_t *rec, const uint8_t *lk, const uint8_t *var, const uint32_t n[3], hm_info_t *o)
+{
+    static const lk_bank_t none;
+    const project_t *q = (const project_t *)rec;
+    const lk_bank_t *b = n[1] ? (const lk_bank_t *)lk : &none;
+    const var_bank_t *v = (const var_bank_t *)var;
+    uint32_t k, i;
+    memset(o, 0, sizeof *o);
+    if (!prj_valid(q, n[0], b, n[1], v, n[2]))
+        return 0;
+    proj_name_get(o->name, q->name);
+    o->bpm = (uint32_t)q->g[G_BPM];
+    o->sets = prj_sets(q, b);
+    o->variations = 1u + (n[2] ? (uint32_t)__builtin_popcount(var_mask(v)) : 0u);
+    for (i = 0; i < b->count; i++)
+        o->locks += lk_is_lock(b, i) != 0;
+    for (k = 0; k < NTRK; k++) {
+        strncpy(o->model[k], DMODELS[(uint32_t)q->t[k].p[P_MODEL] % NMODELS].name, 7);
+        for (i = 0; i < 16u; i++)
+            o->steps[k] |= q->t[k].step[i].on ? 1u << i : 0u;
+    }
+    return 1;
+}
+/* les mêmes, à la piste choisie près */
+int eng_project_same(const uint8_t *a, const uint8_t *b)
+{
+    uint32_t i, sel = __builtin_offsetof(project_t, sel), sum = __builtin_offsetof(project_t, sum);
+    for (i = 0; i < sum; i++)
+        if (a[i] != b[i] && i != sel)
+            return 0;
+    return 1;
+}
+void eng_slots(hm_slot_t o[4])
+{
+    uint32_t s, live;
+    for (s = 0; s < 4u; s++) {
+        live = (int32_t)s == proj_loaded();
+        o[s].filled = proj_slot[s].magic == PROJ_MAGIC;
+        proj_name_get(o[s].name, live ? chain.name : o[s].filled ? proj_slot[s].name : "");
+        o[s].bpm = !o[s].filled ? 0u : (uint32_t)(live ? song.g[G_BPM] : proj_slot[s].g[G_BPM]);
+        o[s].sets = o[s].filled ? prj_sets(&proj_slot[s], &lk_slot[s]) : 0u;
+    }
+}
+
+/* un nom, deux verrous de pas, une variation 2 différente, encore à l'antenne */
+void eng_test_fill(void)
+{
+    uint32_t i;
+    name_set(chain.name, "ESSAI");
+    lock_set(0, 0, P_LEVEL, 3);
+    lock_set(3, 2, P_PAN, 40);
+    cue_var(1);
+    for (i = 0; i < 16u; i += 3u)
+        trk[4].step[i].on ^= 1;
+}
 void eng_test_mute(uint32_t k) { trk[k & 7u].p[P_MUTE] ^= 1; }
 void eng_test_bpm(uint32_t b) { song.g[G_BPM] = (int16_t)b; }

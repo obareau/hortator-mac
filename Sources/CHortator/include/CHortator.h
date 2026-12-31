@@ -51,6 +51,24 @@ bool hm_loop_write(uint32_t k, uint32_t steps, const int8_t *chop, const int8_t 
 bool hm_loop_undo(void);                /* rend à la piste ce qu'elle jouait */
 int hm_loop_result(void);               /* 0 en cours, 1 fait, -1 refusé */
 
+/* Un projet entier, par emplacement (0..3) : trois blocs d'octets, au format de l'éditeur web d'origine. */
+enum { HM_RECORD = 3840, HM_LOCKS = 3208, HM_VARS = 3584 };
+typedef struct {
+    char name[13];
+    uint32_t bpm, sets, variations, locks;      /* sets : un bit par jeu USR qu'il fait jouer */
+    char model[8][8];
+    uint16_t steps[8];                          /* les 16 premiers pas de chaque piste */
+} hm_info_t;
+typedef struct { char name[13]; bool filled; uint32_t bpm, sets; } hm_slot_t;
+bool hm_project_read(uint32_t slot);            /* tel qu'on l'entend, modifications comprises ; puis attendre hm_project_result */
+void hm_project_take(uint8_t *record, uint8_t *locks, uint8_t *vars, uint32_t n[3]);
+/* le range dans slot, puis charge l'emplacement load (-1 : rien) ; n[0] = 0 vide slot. La machine doit être à l'arrêt. */
+bool hm_project_write(uint32_t slot, const uint8_t *record, const uint8_t *locks, const uint8_t *vars, const uint32_t n[3], int32_t load);
+int hm_project_result(void);    /* 0 en cours ; 1 fait ; 2 rangé, pas chargé ; -1 refusé ; -2 occupée ou en lecture ; -3 vide ; -4 mémoire */
+bool hm_project_info(const uint8_t *record, const uint8_t *locks, const uint8_t *vars, const uint32_t n[3], hm_info_t *info);   /* faux : abîmé */
+bool hm_project_same(const uint8_t *record, const uint8_t *other);      /* HM_RECORD octets ; la piste choisie ne compte pas */
+void hm_slots(hm_slot_t slots[4]);
+
 hm_state_t hm_state(void);
 void hm_screen(uint16_t *rgb565);       /* 240 x 240 */
 void hm_take_peaks(float *left, float *right);  /* le plus fort depuis le dernier appel */
@@ -59,4 +77,5 @@ const char *hm_version(void);
 
 /* pour les vérifications seulement, sans fil audio en marche */
 void eng_test_mute(uint32_t track);     /* bascule */
+void eng_test_fill(void);
 void eng_test_bpm(uint32_t bpm);

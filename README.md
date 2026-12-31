@@ -24,6 +24,19 @@ Survoler une commande affiche ce qu'elle fait. Le [manuel d'origine](https://git
 Au premier lancement, quatre projets de démonstration occupent les emplacements A à D.
 Tout est gardé dans `~/Library/Application Support/Hortator/memoire.bin`, l'image de la mémoire flash de la machine.
 
+## Garder ses projets
+
+![Les projets](docs/projets.png)
+
+La machine tient quatre projets. L'onglet **PROJETS** en garde autant qu'on veut, un fichier `.hortator` chacun, dans `~/Musique/Hortator/Projets`.
+
+- **GARDER** (ou ⇧⌘S) écrit le projet tel qu'on l'entend, modifications comprises, avec les samples USR qu'il utilise.
+- **Double-clic** sur une disquette : l'ouvrir dans l'emplacement choisi. La **glisser** sur A, B, C ou D l'ouvre là. Un fichier se glisse aussi depuis le Finder, ou s'y ouvre d'un double-clic.
+- L'app prévient avant de remplacer un projet qui n'est gardé nulle part, ou des samples différents : les jeux USR sont communs aux quatre emplacements. **⌘Z** rend l'emplacement et les samples d'avant.
+- Point orange : le projet chargé. Anneau : des modifications pas encore enregistrées sur la machine.
+
+Le fichier est celui de l'éditeur web de Hortator (`hortator-project`), avec les samples en plus. Un `.json` de cet éditeur s'ouvre aussi. Les presets utilisateur n'y sont pas : le projet garde les réglages de chaque piste, pas la banque.
+
 ## Enregistrer une prise
 
 La touche **PRISE**, sous la machine (ou ⌘R), écrit ce que joue la machine dans un WAV stéréo 24 bits à 44,1 kHz, rangé dans `~/Musique/Hortator`.
@@ -66,7 +79,7 @@ Les autres apps peuvent aussi envoyer au port virtuel « Hortator », toujours o
 
 ## Pas encore là
 
-Sortie MIDI, prises piste par piste, projets en fichiers séparés, Bluetooth et audio USB de la vraie machine.
+Sortie MIDI, prises piste par piste, Bluetooth et audio USB de la vraie machine.
 
 ## Construire
 
@@ -74,7 +87,7 @@ Sortie MIDI, prises piste par piste, projets en fichiers séparés, Bluetooth et
 bash build_app.sh --install
 ```
 
-Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde.
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près.
 Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
 
 - `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.

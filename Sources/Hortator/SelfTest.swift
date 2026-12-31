@@ -491,6 +491,189 @@ enum SelfTest {
         return fails
     }
 
+    /// Un glisser venu d'ailleurs (source nil) ou de l'app, sans souris.
+    private final class Drag: NSObject, NSDraggingInfo {
+        let draggingPasteboard = NSPasteboard(name: NSPasteboard.Name("hortator-essai-\(UUID().uuidString)")), draggingSource: Any?, draggingLocation: NSPoint
+        init(_ u: URL, from s: Any?, at p: NSPoint) { draggingSource = s; draggingLocation = p; super.init(); draggingPasteboard.clearContents(); draggingPasteboard.writeObjects([u as NSURL]) }
+        var draggingDestinationWindow: NSWindow? { nil }
+        var draggingSourceOperationMask: NSDragOperation { .copy }
+        var draggedImageLocation: NSPoint { draggingLocation }
+        var draggedImage: NSImage? { nil }
+        var draggingSequenceNumber: Int { 1 }
+        var draggingFormation = NSDraggingFormation.default, animatesToDestination = false, numberOfValidItemsForDrop = 1
+        var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+        func slideDraggedImage(to p: NSPoint) {}
+        func resetSpringLoading() {}
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for v: NSView?, classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any], using f: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    }
+
+    /// Allume la machine sur une mémoire, joue 8 s, écrit les échantillons bruts : un processus par allumage, pour comparer à l'échantillon près.
+    static func render(_ memory: String, _ out: String) -> Int32 {
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: memory)), d.count == Int(HM_FLASH) else { return 1 }
+        hm_boot([UInt8](d)); _ = play(0.5)
+        hm_button(UInt32(HB_PLAY), true); hm_button(UInt32(HB_PLAY), false)
+        var l = [Float](repeating: 0, count: 512), r = l, all: [Float] = []
+        for _ in 0..<700 { hm_render(&l, &r, 512, 0); all += l; all += r }
+        return (try? all.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: out)) }) == nil ? 1 : 0
+    }
+
+    /// Garder, ouvrir, annuler : par les gestes de l'app, dans un dossier neuf.
+    static func projects(on given: String? = nil) -> Int32 {
+        let box = FileManager.default.temporaryDirectory.appendingPathComponent("hortator-" + UUID().uuidString, isDirectory: true)
+        setenv("HORTATOR_SUPPORT", box.path, 1)
+        guard Project.folder.path.hasPrefix(box.path) else { print("dossier d'essai refusé"); return 1 }
+        try? FileManager.default.createDirectory(at: box, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: box) }
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        func pump(_ until: () -> Bool) {
+            let end = Date(timeIntervalSinceNow: 15)
+            while !until(), Date() < end { _ = play(0.03); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005)) }
+        }
+        func flash() -> [UInt8] { var f = [UInt8](repeating: 0, count: Int(HM_FLASH)); _ = play(0.5); _ = hm_take_flash(&f); return f }
+        func read(_ s: Int, _ kits: [[Sample]] = [[], [], []]) -> Project? {
+            var r: Project?, ok = false
+            Project.read(s, kits: kits) { p, _ in r = p; ok = true }
+            pump { ok }
+            return r
+        }
+        func slots() -> [hm_slot_t] { var a = [hm_slot_t](repeating: hm_slot_t(), count: 4); _ = play(1); hm_slots(&a); return a }
+        /// ce que la machine joue après un allumage sur cette mémoire
+        func sound(_ f: [UInt8]) -> [Float] {
+            let a = box.appendingPathComponent("m.bin"), b = box.appendingPathComponent("s.raw"), p = Process()
+            try! Data(f).write(to: a)
+            p.executableURL = Bundle.main.executableURL; p.arguments = ["--rendu", a.path, b.path]
+            try! p.run(); p.waitUntilExit()
+            return (try? Data(contentsOf: b))?.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } ?? []
+        }
+
+        hm_boot(nil)
+        let desk = Desk(frame: CGRect(origin: .zero, size: Desk.design)), w = NSWindow(contentRect: desk.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = desk
+        desk.shelf.muted = true; desk.shelf.drawer = .projects
+        let v = desk.shelf.projects, bank = v.bank
+        var asked: [String] = [], answers: [Int] = []
+        v.ask = { t, _, _, s in asked.append(t); return (answers.isEmpty ? 0 : answers.removeFirst(), s ?? 0) }
+        func open(_ u: URL, _ s: Int) -> Bool { var r: Bool?; v.open(u, in: s) { r = $0 }; pump { r != nil }; _ = play(0.3); return r ?? false }
+        func keep(_ s: Int) -> URL? { var r: URL?, ok = false; v.keep(s) { r = $0; ok = true }; pump { ok }; pump { v.disks.allSatisfy { $0.project != nil || $0.problem != nil } }; return r }
+        func undo() { bank.undo(); pump { !bank.busy && !v.busy && !(hm_project_result() == 0) }; _ = play(0.5) }
+
+        let all = (0..<4).map { read($0)! }
+        if given == nil { for (i, p) in all.enumerated() { print("      \(ProjectsView.letters[i]) : \(p.info.name), \(p.info.bpm) BPM, \(p.info.variations) variation(s), \(p.info.locks) verrou(s), \(p.info.models.joined(separator: " "))") } }
+        check("les quatre projets se lisent, noms et tempos compris", zip(all, slots()).allSatisfy { $0.info.name == Project.text($1.name) && $0.info.bpm == Int($1.bpm) && $1.filled })
+        check("lire ne modifie rien", hm_state().unsaved == 0 && !{ var f = [UInt8](repeating: 0, count: Int(HM_FLASH)); _ = hm_take_flash(&f); return hm_take_flash(&f) }())
+
+        // d'autres sons que le projet, pour les conflits
+        let tone = (0..<8000).map { (i: Int) -> Int16 in let t = Double(i); return Int16(12_000 * sin(t * 0.05) * exp(-t / 2500)) }
+        let mine = [Sample(name: "TON", pcm: tone, hz: 22_050), Sample(name: "BIS", pcm: Array(tone.reversed()), hz: 22_050)]
+        if let given {
+            let file = URL(fileURLWithPath: given), edited = try! Project(file)
+            // sur une machine neuve : les samples suivent, puis repartent
+            answers = [1]
+            check("machine neuve : le projet apporte ses samples", bank.sets[0].isEmpty && open(file, 1) && bank.sets[0] == mine && read(1, bank.sets)?.same(edited) == true)
+            undo()
+            check("⌘Z : l'emplacement et le jeu sont rendus", bank.sets[0].isEmpty && read(1)?.same(all[1]) == true)
+            // glisser une disquette : seulement sur un emplacement ; un fichier du Finder : partout
+            func drag(_ from: Any?, _ p: CGPoint) -> Bool {
+                let i = Drag(file, from: from, at: v.convert(CGPoint(x: p.x * v.bounds.width / ProjectsView.design.width, y: p.y * v.bounds.width / ProjectsView.design.width), to: nil))
+                guard desk.draggingEntered(i) == .copy, desk.performDragOperation(i) else { desk.draggingExited(i); return false }
+                desk.draggingEnded(i)
+                pump { v.busy }; pump { !v.busy && !bank.busy }; _ = play(0.3)
+                return true
+            }
+            let b = CGPoint(x: v.plate(1).midX, y: v.plate(1).midY)
+            check("une disquette lâchée à côté ne fait rien", !drag(v, CGPoint(x: 600, y: 40)))
+            answers = [1]
+            check("glissée sur B, elle s'y ouvre", drag(v, b) && read(1, bank.sets)?.same(edited) == true && hm_state().loaded == 1)
+            undo()
+            answers = [1]
+            check("un fichier du Finder s'ouvre dans l'emplacement visé", drag(nil, b) && read(1, bank.sets)?.same(edited) == true)
+            undo()
+            check("⌘Z rend B", read(1)?.same(all[1]) == true)
+            // d'autres sons sont déjà là
+            bank.put(0, [mine[1]]); pump { !bank.busy }
+            answers = [1, 1]; asked = []
+            check("d'autres sons sont là : la question est posée, on garde les siens", open(file, 1) && asked.count == 2 && bank.sets[0] == [mine[1]])
+            undo()
+            answers = [1, 0]
+            check("ou on prend ceux du fichier", open(file, 1) && bank.sets[0] == mine)
+            undo()
+            check("⌘Z : les autres sons reviennent", bank.sets[0] == [mine[1]] && read(1)?.same(all[1]) == true)
+            answers = [2]
+            check("annuler la question ne change rien", !open(file, 1) && read(1)?.same(all[1]) == true)
+
+            // en lecture, vers un emplacement vide, et retour
+            var done = false
+            Project.write(nil, to: 2, load: nil) { _, _ in done = true }; pump { done }
+            check("un emplacement vidé l'est", !slots()[2].filled && read(2) == nil)
+            asked = []; check("GARDER un emplacement vide : un message, pas de fichier", keep(2) == nil && asked.count == 1)
+            tap(HB_PLAY)
+            answers = [1]; asked = []
+            check("en lecture : la machine s'arrête, le projet s'ouvre sans question sur l'emplacement", hm_state().playing && open(file, 2) && !hm_state().playing && hm_state().loaded == 2 && asked.count == 1)
+            // on y travaille, puis ⌘Z : prévenu
+            eng_test_fill(); _ = play(1)
+            check("(le projet ouvert est modifié)", hm_state().unsaved & 4 == 4)
+            answers = [0]; asked = []; undo()
+            check("⌘Z après y avoir travaillé : la question protège le travail", asked.count == 1 && slots()[2].filled && hm_state().loaded == 2)
+            answers = [1]; undo()
+            check("confirmé : l'emplacement est vide de nouveau", !slots()[2].filled)
+
+            // des fichiers abîmés ou étrangers
+            let good = try! Data(contentsOf: file)
+            func bad(_ n: String, _ d: Data) -> Bool { let u = box.appendingPathComponent(n); try! d.write(to: u); asked = []; answers = []; return !open(u, 1) && asked.count == 1 && read(1)?.same(all[1]) == true }
+            var text = String(decoding: good, as: UTF8.self)
+            check("un fichier étranger est refusé", bad("a.json", Data("{\"format\":\"autre\",\"version\":1}".utf8)))
+            check("un fichier coupé est refusé", bad("b.hortator", good.prefix(good.count / 2)))
+            let at = text.range(of: "\"record\"")!.upperBound, q = text.range(of: "\"data\" : \"", range: at..<text.endIndex)!.upperBound, i = text.index(q, offsetBy: 900)
+            text.replaceSubrange(i...i, with: text[i] == "A" ? "B" : "A")
+            check("un octet changé est refusé", bad("c.hortator", Data(text.utf8)))
+            var r = edited.record; r[2000] ^= 1
+            check("la machine refuse un enregistrement faux", (try? Project(record: r, locks: edited.locks, vars: edited.vars)) == nil)
+            return fails
+        }
+
+        // un projet chargé de tout : réglage, verrou de pas, variation 2, samples, rien d'enregistré
+        bank.put(0, mine); pump { !bank.busy }
+        hm_sample_assign(0, 1); _ = play(0.2)
+        tap(HB_HOME); tap(HB_EDIT); hm_encoder(UInt32(HE_K2), 9); _ = play(0.5)
+        eng_test_fill(); _ = play(4)
+        let pixels = screen(), edited = read(0, bank.sets)!
+        check("les modifications en cours sont dans la copie", !edited.same(all[0]) && edited.info.sets == [0] && edited.samples.keys.sorted() == [0])
+        check("nom, variation 2 et verrous compris", edited.info.name == "ESSAI" && edited.info.variations == 2 && edited.info.locks == 2 && !edited.vars.isEmpty)
+        check("la machine garde les siennes, à enregistrer", hm_state().unsaved & 1 == 1 && similar(screen(), pixels))
+        let file = keep(0)
+        check("GARDER : un fichier, dans le dossier des projets", file.map { $0.deletingLastPathComponent().path == Project.folder.path } == true && v.disks.count == 1)
+        check("le fichier relu est identique", (try? Project(file!))?.same(edited) == true)
+        check("GARDER deux fois : pas de doublon", keep(0)?.lastPathComponent == file?.lastPathComponent && v.disks.count == 1)
+        if let d = ProcessInfo.processInfo.environment["HORTATOR_COPIE"] { try? FileManager.default.copyItem(at: file!, to: URL(fileURLWithPath: d)) }
+
+        // il part dans l'emplacement D, et doit y jouer exactement comme en A
+        hm_save(); _ = play(4)
+        let inA = flash()
+        answers = [1]; asked = []
+        check("ouvert dans D, après une question", open(file!, 3) && asked.count == 1 && hm_state().loaded == 3 && hm_state().unsaved == 0)
+        check("D contient le projet, A n'a pas bougé", read(3, bank.sets)?.same(edited) == true && read(0, bank.sets)?.same(edited) == true)
+        let inD = flash()
+        undo()
+        check("⌘Z : D est rendu, on revient sur A", read(3)?.same(all[3]) == true && hm_state().loaded == 0 && bank.sets[0] == mine)
+        let kept = flash()
+
+        // la suite sur une machine neuve : un autre processus, comme un premier lancement
+        let child = Process()
+        fflush(stdout)
+        child.executableURL = Bundle.main.executableURL; child.arguments = ["--selftest-projets-neuve", file!.path]
+        try! child.run(); child.waitUntilExit()
+        fails += child.terminationStatus
+
+        // le son, à l'échantillon près
+        let again = sound(inA)
+        let a = sound(inA), d = sound(inD), z = sound(kept)
+        check("D sonne exactement comme A (\(a.count / 2) échantillons, niveau \(a.map(abs).max()!))", a == again && a == d && a.contains { abs($0) > 0.05 })
+        check("après ⌘Z, A sonne toujours pareil", a == z)
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails == 0 ? 0 : 1
+    }
+
     static func snapshot(_ path: String) -> Int32 {
         hm_boot(nil)
         if ProcessInfo.processInfo.environment["HORTATOR_DEMO"] != nil { _ = samples(keep: true) }
@@ -500,6 +683,11 @@ enum SelfTest {
         v.output = "Haut-parleurs du Mac"; v.input = "Toutes les entrées"
         _ = play(0.5); tap(HB_PLAY); _ = play(2.3)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))   // les ondes des prises se lisent à part
+        if CommandLine.arguments.contains("--projets") {
+            desk.shelf.drawer = .projects
+            for s in 0..<4 { var ok = false; desk.shelf.projects.keep(s) { _ in ok = true }; while !ok { _ = play(0.03); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) } }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+        }
         if CommandLine.arguments.contains("--samples") { desk.shelf.drawer = .samples }
         if let i = CommandLine.arguments.firstIndex(of: "--boucle"), let s = try? Source(URL(fileURLWithPath: CommandLine.arguments[i + 1]), trim: false) { desk.shelf.samples.open(s) {} }
         _ = play(0.5)
