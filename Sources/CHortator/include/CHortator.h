@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+/* Le firmware tourne dans le fil audio (hm_render). Le reste de l'app lui parle par une file, et lit des copies. */
+
+enum { HM_LCD = 240, HM_FLASH = 0x100000 };
+
+/* L'ordre des boutons et encodeurs est celui de panel.c. */
+enum { HB_FX, HB_SCL, HB_ENV, HB_LFO, HB_EDIT, HB_GLO, HB_HOME, HB_SAVE, HB_ARP, HB_SEQ, HB_PLAY, HB_REC, HB_OCTDN, HB_OCTUP };
+enum { HE_SELECT, HE_ALGO, HE_PRESET, HE_K1, HE_K2, HE_K3, HE_K4 };
+
+typedef struct {
+    uint32_t leds, key_leds;    /* un bit par bouton, un bit par touche */
+    uint32_t unsaved;           /* bits 0..3 : projets A..D à enregistrer ; 4 : motif hors projet */
+    int32_t loaded;             /* projet chargé, -1 aucun */
+    uint32_t frame;             /* change à chaque nouvelle image de l'écran */
+    bool playing;
+    uint32_t clock;             /* 0 : son propre tempo ; 1 : suit l'horloge MIDI du Mac */
+    uint32_t bpm;
+    uint32_t midi_seen;         /* messages MIDI reçus depuis l'ouverture (hors horloge) */
+} hm_state_t;
+
+void hm_boot(const uint8_t *flash);     /* avant hm_render ; NULL : première fois, projets de démo */
+void hm_render(float *left, float *right, uint32_t frames, uint64_t host_time);     /* un seul fil à la fois ; right peut être NULL ;
+                                           host_time : quand ce bloc sera entendu (mach), 0 inconnu */
+
+void hm_button(uint32_t button, bool down);
+void hm_key(uint32_t key, bool down);
+void hm_encoder(uint32_t encoder, int32_t steps);
+void hm_master(uint32_t value);         /* 0..1023 */
+void hm_save(void);
+void hm_midi(uint32_t usb_packet, uint64_t host_time);      /* un paquet USB-MIDI, et son heure d'arrivée (mach) */
+void hm_follow_clock(bool on);
+
+/* L'enregistrement : le fil audio remplit un anneau de 12 s, un autre fil le vide. */
+uint32_t hm_record(bool on);            /* armer (attend le premier son ou PLAY) ou arrêter ; rend le numéro de l'ordre */
+uint32_t hm_record_done(void);          /* le dernier ordre exécuté par le fil audio */
+uint32_t hm_record_read(float *stereo, uint32_t frames);        /* un seul lecteur */
+uint32_t hm_record_lost(void);          /* trames perdues depuis l'armement, faute de lecteur */
+
+hm_state_t hm_state(void);
+void hm_screen(uint16_t *rgb565);       /* 240 x 240 */
+void hm_take_peaks(float *left, float *right);  /* le plus fort depuis le dernier appel */
+bool hm_take_flash(uint8_t *flash);     /* vrai si la mémoire a changé depuis le dernier appel : elle est copiée */
+const char *hm_version(void);

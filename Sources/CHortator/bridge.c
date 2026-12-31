@@ -1,0 +1,301 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Entre l'app et le firmware. Le fil audio n'attend jamais : il essaie le verrou, et recommence au bloc suivant. */
+#include "CHortator.h"
+#include <mach/mach_time.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <string.h>
+
+void sim_init(int fresh);
+uint32_t sim_render(uint32_t frames);
+void sim_btn(uint32_t label, int down);
+void sim_key(uint32_t n, int down);
+void sim_enc(uint32_t role, int32_t steps);
+void sim_master(uint32_t v);
+uint32_t sim_leds(void), sim_key_leds(void), sim_playing(void);
+uint16_t *sim_fb(void);
+float *sim_audio(void);
+uint8_t *sim_flash(void);
+uint32_t *sim_flash_dirty(void);
+void sim_flash_clean(void);
+uint32_t eng_unsaved(void);
+int32_t eng_loaded(void);
+void eng_save(void);
+const char *eng_version(void);
+int eng_midi_room(void);
+void eng_midi(uint32_t pkt, uint32_t age);
+void eng_clock(int on);
+uint32_t eng_clock_source(void), eng_bpm(void);
+
+/* ---- la file des gestes : plusieurs fils écrivent (sous verrou), le fil audio lit */
+enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD };
+typedef struct { uint32_t kind, id; int32_t value; uint64_t time; } event_t;
+#define EVENTS 1024u
+static event_t ev[EVENTS];
+static _Atomic uint32_t ev_w, ev_r;
+static os_unfair_lock ev_lock = OS_UNFAIR_LOCK_INIT;
+
+static void push_at(uint32_t kind, uint32_t id, int32_t value, uint64_t time)
+{
+    os_unfair_lock_lock(&ev_lock);
+    uint32_t w = atomic_load_explicit(&ev_w, memory_order_relaxed);
+    if (w - atomic_load_explicit(&ev_r, memory_order_acquire) < EVENTS) {
+        ev[w % EVENTS] = (event_t){kind, id, value, time};
+        atomic_store_explicit(&ev_w, w + 1u, memory_order_release);
+    }
+    os_unfair_lock_unlock(&ev_lock);
+}
+
+static void push(uint32_t kind, uint32_t id, int32_t value) { push_at(kind, id, value, 0); }
+
+/* l'heure mach du premier échantillon du bloc, ramenée au moment où il est calculé (sans l'avance de la carte son) */
+static double samples_per_tick, lead;
+static uint64_t block_time;
+static _Atomic uint32_t midi_seen;
+
+static void block_starts(uint64_t host)
+{
+    uint64_t now = mach_absolute_time();
+    if (!samples_per_tick) {
+        mach_timebase_info_data_t t;
+        mach_timebase_info(&t);
+        samples_per_tick = (double)t.numer / t.denom * 44100e-9;
+    }
+    if (!host) {
+        block_time = now;
+        return;
+    }
+    double d = (double)(int64_t)(host - now), off = d - lead;
+    lead = off * samples_per_tick > 4410 || off * samples_per_tick < -4410 ? d : lead + off * 0.01;   /* autre carte : on repart */
+    block_time = host - (int64_t)lead;
+}
+static uint32_t age_of(uint64_t t, uint32_t done)
+{
+    double a = ((double)(int64_t)(block_time - t)) * samples_per_tick + done;
+    return a <= 0 ? 0 : a > 22050 ? 22050 : (uint32_t)a;
+}
+
+/* ---- l'enregistrement */
+#define REC_FRAMES (1u << 19)
+static float rec_ring[2u * REC_FRAMES];
+static _Atomic uint32_t rec_w, rec_r, rec_done, rec_lost;
+static uint32_t rec_sent;       /* sous rec_lock */
+static os_unfair_lock rec_lock = OS_UNFAIR_LOCK_INIT;
+static enum { REC_OFF, REC_ARMED, REC_ON } rec;         /* fil audio */
+
+static void rec_block(const float *a, uint32_t n)
+{
+    uint32_t i = 0, w;
+    if (rec == REC_OFF)
+        return;
+    if (rec == REC_ARMED) {
+        if (!sim_playing())     /* en lecture on part tout de suite, même sur un silence : la mesure est gardée */
+            while (i < n && a[2u * i] < 1e-4f && a[2u * i] > -1e-4f && a[2u * i + 1u] < 1e-4f && a[2u * i + 1u] > -1e-4f)
+                i++;
+        if (i == n)
+            return;
+        rec = REC_ON;
+    }
+    w = atomic_load_explicit(&rec_w, memory_order_relaxed);
+    if (REC_FRAMES - (w - atomic_load_explicit(&rec_r, memory_order_acquire)) < n - i) {
+        atomic_fetch_add_explicit(&rec_lost, n - i, memory_order_relaxed);
+        return;
+    }
+    for (; i < n; i++, w++) {
+        rec_ring[2u * (w % REC_FRAMES)] = a[2u * i];
+        rec_ring[2u * (w % REC_FRAMES) + 1u] = a[2u * i + 1u];
+    }
+    atomic_store_explicit(&rec_w, w, memory_order_release);
+}
+uint32_t hm_record(bool on)
+{
+    os_unfair_lock_lock(&rec_lock);
+    uint32_t id = ++rec_sent;
+    if (on) {                   /* l'ancien enregistrement est fini : le lecteur repart de zéro */
+        atomic_store(&rec_r, atomic_load(&rec_w));
+        atomic_store(&rec_lost, 0);
+    }
+    push(EV_RECORD, id, on);
+    os_unfair_lock_unlock(&rec_lock);
+    return id;
+}
+uint32_t hm_record_done(void) { return atomic_load_explicit(&rec_done, memory_order_acquire); }
+uint32_t hm_record_lost(void) { return atomic_load_explicit(&rec_lost, memory_order_relaxed); }
+uint32_t hm_record_read(float *out, uint32_t frames)
+{
+    uint32_t r = atomic_load_explicit(&rec_r, memory_order_relaxed), n = atomic_load_explicit(&rec_w, memory_order_acquire) - r, i;
+    n = n < frames ? n : frames;
+    for (i = 0; i < n; i++) {
+        out[2u * i] = rec_ring[2u * ((r + i) % REC_FRAMES)];
+        out[2u * i + 1u] = rec_ring[2u * ((r + i) % REC_FRAMES) + 1u];
+    }
+    atomic_store_explicit(&rec_r, r + n, memory_order_release);
+    return n;
+}
+
+static void take_events(uint32_t done)
+{
+    uint32_t r = atomic_load_explicit(&ev_r, memory_order_relaxed), w = atomic_load_explicit(&ev_w, memory_order_acquire);
+    uint32_t btn = 0, key = 0;      /* touchés dans ce passage */
+    for (; r != w; r++) {
+        event_t e = ev[r % EVENTS];
+        /* deux gestes sur la même touche : le second attend, sinon le firmware ne verrait pas le premier */
+        if ((e.kind == EV_BTN && (btn >> e.id) & 1u) || (e.kind == EV_KEY && (key >> e.id) & 1u))
+            break;
+        if (e.kind == EV_MIDI && !eng_midi_room())
+            break;                  /* le firmware jette tout quand son tampon déborde : le reste attend */
+        switch (e.kind) {
+        case EV_BTN: sim_btn(e.id, e.value); btn |= 1u << e.id; break;
+        case EV_KEY: sim_key(e.id, e.value); key |= 1u << e.id; break;
+        case EV_ENC: sim_enc(e.id, e.value); break;
+        case EV_MASTER: sim_master((uint32_t)e.value); break;
+        case EV_SAVE: eng_save(); break;
+        case EV_MIDI: eng_midi(e.id, age_of(e.time, done)); break;
+        case EV_RECORD:
+            rec = e.value ? REC_ARMED : REC_OFF;
+            atomic_store_explicit(&rec_done, e.id, memory_order_release);
+            break;
+        case EV_CLOCK: eng_clock(e.value); break;
+        }
+    }
+    atomic_store_explicit(&ev_r, r, memory_order_release);
+}
+
+void hm_button(uint32_t b, bool down) { if (b < 14u) push(EV_BTN, b, down); }
+void hm_key(uint32_t k, bool down) { if (k < 27u) push(EV_KEY, k, down); }
+void hm_encoder(uint32_t e, int32_t steps) { if (e < 7u && steps) push(EV_ENC, e, steps); }
+void hm_master(uint32_t v) { push(EV_MASTER, 0, (int32_t)(v > 1023u ? 1023u : v)); }
+void hm_follow_clock(bool on) { push(EV_CLOCK, 0, on); }
+void hm_midi(uint32_t pkt, uint64_t t)
+{
+    if ((pkt & 15u) != 15u)
+        atomic_fetch_add_explicit(&midi_seen, 1u, memory_order_relaxed);
+    push_at(EV_MIDI, pkt, 0, t);
+}
+void hm_save(void) { push(EV_SAVE, 0, 0); }
+
+/* ---- ce que l'app lit : des copies, refaites après chaque image du firmware */
+#define SECTOR 4096u
+#define SECTORS (HM_FLASH / SECTOR)
+static os_unfair_lock out_lock = OS_UNFAIR_LOCK_INIT;
+static uint16_t out_fb[HM_LCD * HM_LCD];
+static uint8_t out_flash[HM_FLASH];
+static bool out_flash_new;
+static hm_state_t out;
+static float peak_l, peak_r, now_l, now_r;
+static bool fresh_frame;
+static uint32_t frame_no, unsaved_in, unsaved;
+
+static void publish(void)       /* sous out_lock */
+{
+    uint32_t *dirty = sim_flash_dirty(), s, any = 0;
+    if (memcmp(out_fb, sim_fb(), sizeof out_fb)) {
+        memcpy(out_fb, sim_fb(), sizeof out_fb);
+        frame_no++;
+    }
+    for (s = 0; s < SECTORS; s++)
+        if ((dirty[s / 32u] >> (s % 32u)) & 1u) {
+            memcpy(out_flash + s * SECTOR, sim_flash() + s * SECTOR, SECTOR);
+            any = 1;
+        }
+    if (any) {
+        sim_flash_clean();
+        out_flash_new = true;
+        unsaved_in = 0;
+    }
+    if (!unsaved_in) {          /* une somme de tout le projet : quelques fois par seconde suffisent */
+        unsaved = eng_unsaved();
+        unsaved_in = 16;
+    }
+    unsaved_in--;
+    out = (hm_state_t){sim_leds(), sim_key_leds(), unsaved, eng_loaded(), frame_no, sim_playing() != 0, eng_clock_source(), eng_bpm(), 0};
+}
+
+void hm_boot(const uint8_t *flash)
+{
+    if (flash) {
+        memcpy(sim_flash(), flash, HM_FLASH);
+        sim_flash_clean();
+    }
+    sim_init(!flash);
+    if (!flash)     /* l'installation des démos laisse un projet D vidé en mémoire vive : on rallume depuis la flash */
+        sim_init(0);
+    os_unfair_lock_lock(&out_lock);
+    memcpy(out_flash, sim_flash(), HM_FLASH);
+    unsaved_in = 0;
+    publish();
+    out_flash_new = !flash;
+    os_unfair_lock_unlock(&out_lock);
+}
+
+void hm_render(float *left, float *right, uint32_t frames, uint64_t host_time)
+{
+    uint32_t done = 0;
+    block_starts(host_time);
+    while (frames) {
+        uint32_t n = frames < 128u ? frames : 128u, i;
+        const float *a;
+        take_events(done);
+        done += n;
+        fresh_frame |= sim_render(n) != 0;
+        a = sim_audio();
+        rec_block(a, n);
+        for (i = 0; i < n; i++) {
+            float l = a[2u * i], r = a[2u * i + 1u];
+            left[i] = l;
+            if (right)
+                right[i] = r;
+            l = l < 0 ? -l : l;
+            r = r < 0 ? -r : r;
+            now_l = l > now_l ? l : now_l;
+            now_r = r > now_r ? r : now_r;
+        }
+        left += n;
+        if (right)
+            right += n;
+        frames -= n;
+        if (os_unfair_lock_trylock(&out_lock)) {
+            peak_l = now_l > peak_l ? now_l : peak_l;
+            peak_r = now_r > peak_r ? now_r : peak_r;
+            now_l = now_r = 0;
+            if (fresh_frame)
+                publish();
+            fresh_frame = false;
+            os_unfair_lock_unlock(&out_lock);
+        }
+    }
+}
+
+hm_state_t hm_state(void)
+{
+    os_unfair_lock_lock(&out_lock);
+    hm_state_t s = out;
+    os_unfair_lock_unlock(&out_lock);
+    s.midi_seen = atomic_load_explicit(&midi_seen, memory_order_relaxed);
+    return s;
+}
+void hm_screen(uint16_t *rgb565)
+{
+    os_unfair_lock_lock(&out_lock);
+    memcpy(rgb565, out_fb, sizeof out_fb);
+    os_unfair_lock_unlock(&out_lock);
+}
+void hm_take_peaks(float *l, float *r)
+{
+    os_unfair_lock_lock(&out_lock);
+    *l = peak_l;
+    *r = peak_r;
+    peak_l = peak_r = 0;
+    os_unfair_lock_unlock(&out_lock);
+}
+bool hm_take_flash(uint8_t *flash)
+{
+    os_unfair_lock_lock(&out_lock);
+    bool n = out_flash_new;
+    if (n)
+        memcpy(flash, out_flash, HM_FLASH);
+    out_flash_new = false;
+    os_unfair_lock_unlock(&out_lock);
+    return n;
+}
+const char *hm_version(void) { return eng_version(); }

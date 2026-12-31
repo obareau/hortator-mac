@@ -1,0 +1,69 @@
+# Hortator pour Mac
+
+La boîte à rythmes [Hortator](https://github.com/deadactive/hortator) (firmware du M-VAVE FM-1, par DEADACTIVE) en app macOS native.
+Portage non officiel. Le firmware d'origine est compilé tel quel : mêmes sons, mêmes écrans, mêmes projets.
+
+![La machine](docs/hortator.png)
+
+macOS 12.3 ou plus récent. Aucune dépendance, aucune page web : AppKit, Core Audio et le C d'origine.
+
+## Jouer
+
+| Geste | Effet |
+| --- | --- |
+| Clic, ou les touches affichées sur la machine | jouer, appuyer ; tenir pour les fonctions « tenir » |
+| Glisser vers le haut ou le bas, molette, flèches haut et bas | tourner le bouton |
+| Clic droit | garder un bouton enfoncé, pour les combinaisons ; un clic le relâche |
+| Espace, Entrée, Échap | PLAY, REC, HOME |
+| ⌘S | enregistrer le projet en cours (à l'arrêt, comme sur la machine) |
+| SORTIE, sur la façade ou dans le menu | choisir la carte son ; le choix est gardé, et le son sort sur ses voies 1 et 2 |
+| ⌘K | montrer ou cacher les repères du clavier |
+
+Survoler une commande affiche ce qu'elle fait. Le [manuel d'origine](https://github.com/deadactive/hortator#readme) vaut pour tout le reste.
+
+Au premier lancement, quatre projets de démonstration occupent les emplacements A à D.
+Tout est gardé dans `~/Library/Application Support/Hortator/memoire.bin`, l'image de la mémoire flash de la machine.
+
+## Enregistrer une prise
+
+La touche **PRISE**, sous la machine (ou ⌘R), écrit ce que joue la machine dans un WAV stéréo 24 bits à 44,1 kHz, rangé dans `~/Musique/Hortator`.
+Elle attend le premier son ou PLAY : la prise commence net, sans blanc à couper. Un second appui l'arrête.
+
+Les prises se rangent à côté : un clic les écoute, un glisser les envoie dans Logic ou le Finder, un clic droit les renomme ou les met à la corbeille.
+Le son est pris à la sortie de la machine, donc après son bouton MASTER. Quitter en pleine prise la garde.
+
+## MIDI
+
+Le bandeau **MIDI** de la façade (ou le menu MIDI) choisit l'entrée : toutes, une seule, ou aucune. Son voyant s'allume à chaque message reçu.
+Les autres apps peuvent aussi envoyer au port virtuel « Hortator », toujours ouvert.
+
+- **Notes** : canal 10 par défaut, une note par piste (NOTE de chaque piste, à partir de 36 pour la grosse caisse). GLO > SYSTEM > ROUT change la règle : `SEL` joue la piste choisie en hauteur, `TRACK` donne un canal par piste, de 1 à 8.
+- **Horloge** : « Suivre l'horloge MIDI » dans le même menu, ou GLO > CLK sur `USB`. Ce réglage appartient au projet. Si plusieurs appareils envoient une horloge, le premier garde la main.
+- **MIDI LEARN** : tenir GLO et toucher sol 4 (la touche `:` en AZERTY), relâcher, tourner un réglage de la machine, puis bouger la commande du contrôleur. OCT+ termine.
+
+## Pas encore là
+
+Sortie MIDI, prises piste par piste, import de samples, projets en fichiers séparés, Bluetooth et audio USB de la vraie machine.
+
+## Construire
+
+```bash
+bash build_app.sh --install
+```
+
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon.
+Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
+
+- `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.
+- `Sources/CHortator/engine.c`, `bridge.c` : le pont. Le firmware vit dans le fil audio, l'app lui parle par une file et lit des copies.
+- `Sources/Hortator/` : l'app.
+
+## Licence et modifications
+
+Version modifiée de Hortator, faite en décembre 2026 : le firmware est intact, l'app Mac autour est nouvelle.
+
+GPL v3 (`LICENSE`), comme Hortator et [Felucca](https://github.com/hugelton/Felucca) de Leo Kuroshita, dont il est issu.
+Les autres composants sont listés dans `Sources/CHortator/upstream/LICENSING.md`.
+
+**À régler avant toute diffusion :** ce fichier réserve les droits des sons de batterie produits par `tools/gen_waves.py`
+(Hügelton Sample Pack), présents ici dans le jeu de samples PERC. La photo de la façade d'origine n'est pas reprise : la machine est redessinée.

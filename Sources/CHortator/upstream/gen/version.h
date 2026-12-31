@@ -1,0 +1,1 @@
+#define FELUCCA_VERSION "DRUM-1.0.1"

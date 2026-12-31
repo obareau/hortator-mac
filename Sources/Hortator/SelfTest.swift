@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import AppKit
+import AVFoundation
+import CHortator
+import CoreMIDI
+
+/// Vérifie le pont sans fenêtre ni son : les vraies fonctions de l'app, sur le vrai firmware.
+enum SelfTest {
+    static func play(_ seconds: Double) -> Float {
+        var l = [Float](repeating: 0, count: 512), r = l, peak: Float = 0
+        for _ in 0..<Int(seconds * 44_100 / 512) {
+            hm_render(&l, &r, 512, 0)
+            for v in l + r { peak = max(peak, abs(v)) }
+        }
+        return peak
+    }
+    static func tap(_ b: Int) { hm_button(UInt32(b), true); _ = play(0.06); hm_button(UInt32(b), false); _ = play(0.06) }
+    static func screen() -> [UInt16] { var s = [UInt16](repeating: 0, count: Int(HM_LCD * HM_LCD)); hm_screen(&s); return s }
+
+    static func run() -> Int32 {
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        var flash = [UInt8](repeating: 0, count: Int(HM_FLASH))
+
+        hm_boot(nil)
+        _ = play(0.5)
+        check("première mise en marche : projet A chargé, rien à enregistrer", hm_state().loaded == 0 && hm_state().unsaved == 0)
+        check("la mémoire est à écrire", hm_take_flash(&flash) && !hm_take_flash(&flash))
+        check("silence avant PLAY", play(0.5) < 0.001)
+        // appui et relâchement dans le même bloc : le geste ne doit pas se perdre
+        hm_button(UInt32(HB_PLAY), true); hm_button(UInt32(HB_PLAY), false)
+        check("PLAY très bref : la machine joue", play(1) > 0.01 && hm_state().playing)
+        tap(HB_PLAY)
+        check("PLAY : elle s'arrête", !hm_state().playing)
+        _ = play(3)
+        tap(HB_HOME)          // de TRACKS (les touches sont des pas) à HOME (elles jouent les pistes)
+        _ = play(0.5)
+        hm_key(0, true)
+        check("une touche frappe la piste 1", play(0.3) > 0.01)
+        hm_key(0, false)
+        _ = play(0.5)
+        let before = screen()
+        tap(HB_EDIT)
+        check("EDIT change l'écran", screen() != before)
+        let edit = screen()
+        hm_encoder(UInt32(HE_K1), 5); _ = play(0.2)
+        check("KNOB 1 change l'écran", screen() != edit)
+        hm_encoder(UInt32(HE_K2), 9); _ = play(1)
+        check("le projet A est à enregistrer", hm_state().unsaved & 1 == 1)
+        hm_save(); _ = play(4)
+        let edited = screen()
+        check("enregistré", hm_state().unsaved == 0 && hm_take_flash(&flash))
+
+        hm_boot(flash)
+        _ = play(0.5)
+        check("rallumage : projet A, rien à enregistrer", hm_state().loaded == 0 && hm_state().unsaved == 0)
+        check("rallumage : aucune écriture inutile", !hm_take_flash(&flash))
+        tap(HB_EDIT); _ = play(4)
+        check("rallumage : le réglage est revenu à l'écran", similar(screen(), edited))
+
+        // les vrais gestes de la vue : clavier, clic droit, relâchement quand la fenêtre perd la main
+        let v = PanelView(frame: CGRect(origin: .zero, size: PanelView.design))
+        let w = NSWindow(contentRect: v.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = v
+        func key(_ code: UInt16, _ down: Bool) {
+            let e = NSEvent.keyEvent(with: down ? .keyDown : .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                     context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: code)!
+            if down { v.keyDown(with: e) } else { v.keyUp(with: e) }
+        }
+        func right(_ c: Control) {
+            let r = Panel.box[c]!, p = CGPoint(x: r.midX + PanelView.margin, y: v.bounds.height - r.midY - PanelView.margin)
+            v.rightMouseDown(with: NSEvent.mouseEvent(with: .rightMouseDown, location: p, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber,
+                                                      context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        key(49, true); key(49, false); _ = play(0.3)
+        check("Espace lance la lecture", hm_state().playing)
+        key(49, true); key(49, false); _ = play(1)
+        check("Espace l'arrête", !hm_state().playing)
+        tap(HB_HOME); _ = play(4)
+        let calm = screen()
+        right(.button(HB_GLO)); _ = play(1)
+        check("clic droit sur GLO : l'écran MUTE reste ouvert", screen() != calm)
+        v.releaseAll(); _ = play(1)
+        check("tout relâcher : on revient à la page", similar(screen(), calm))
+
+        let keys = Panel.keyboard.values.filter { if case .key = $0 { return true }; return false }
+        check("les 27 touches sont au clavier", Set(keys).count == 27)
+        check("aucune commande ne se chevauche", Panel.boxes.allSatisfy { a in Panel.boxes.allSatisfy { $0.0 == a.0 || !$0.1.intersects(a.1) } })
+        check("tout tient dans la façade", Panel.boxes.allSatisfy { CGRect(origin: .zero, size: Panel.size).contains($0.1) })
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails == 0 ? 0 : 1
+    }
+    /// Les messages passagers et le témoin de sauvegarde peuvent différer : on compare la zone des valeurs.
+    private static func similar(_ a: [UInt16], _ b: [UInt16]) -> Bool {
+        let d = zip(a, b).filter { $0 != $1 }.count
+        print("      (pixels différents : \(d) sur \(a.count))")
+        return d < 600
+    }
+
+    /// Ouvre chaque sortie, en muet, et vérifie qu'elle fait vraiment avancer la machine.
+    static func outputs() -> Int32 {
+        setenv("HORTATOR_MUTE", "1", 1)
+        hm_boot(nil)
+        let before = UserDefaults.standard.string(forKey: "sortie"), a = Audio()
+        var fails: Int32 = 0
+        for d in Device.all() {
+            a.chosen = d.uid
+            _ = hm_state()
+            hm_button(UInt32(HB_PLAY), true); hm_button(UInt32(HB_PLAY), false)
+            var l: Float = 0, r: Float = 0
+            hm_take_peaks(&l, &r)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.5))
+            hm_take_peaks(&l, &r)
+            let ok = a.device == d && a.problem == nil && hm_state().playing && l > 0.01
+            print(ok ? "ok   " : "RATÉ ", d.name, "— niveau \(l), \(a.problem ?? "sans erreur")")
+            if !ok { fails += 1 }
+            hm_button(UInt32(HB_PLAY), true); hm_button(UInt32(HB_PLAY), false)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+        }
+        a.stop()
+        UserDefaults.standard.set(before, forKey: "sortie")
+        return fails
+    }
+
+    /// Une prise comparée échantillon par échantillon à ce que la machine a sorti.
+    static func takes() -> Int32 {
+        // toujours un dossier neuf : jamais celui de vraies prises
+        let box = FileManager.default.temporaryDirectory.appendingPathComponent("hortator-" + UUID().uuidString, isDirectory: true)
+        setenv("HORTATOR_SUPPORT", box.path, 1)
+        guard Recorder.folder.path.hasPrefix(box.path) else { print("dossier d'essai refusé"); return 1 }
+        defer { try? FileManager.default.removeItem(at: box) }
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        hm_boot(nil); _ = play(0.5)
+        let r = Recorder()
+        var got: [URL] = []
+        r.onTake = { got.append($0) }
+        func wait(_ s: Double) { RunLoop.main.run(until: Date(timeIntervalSinceNow: s)) }
+        /// fait tourner la machine vingt fois plus vite que le temps réel, en gardant ce qu'elle sort
+        func roll(_ seconds: Double) -> [Float] {
+            var out: [Float] = [], l = [Float](repeating: 0, count: 512), r = l
+            for k in 0..<Int(seconds * 44_100 / 512) {
+                hm_render(&l, &r, 512, 0)
+                for i in 0..<512 { out.append(l[i]); out.append(r[i]) }
+                if k % 40 == 0 { wait(0.02) }
+            }
+            return out
+        }
+        func samples(_ u: URL) -> [Float] {
+            guard let d = try? Data(contentsOf: u), d.count > 44 else { return [] }
+            return stride(from: 44, to: d.count - 2, by: 3).map { i in
+                Float((Int32(d[i]) << 8 | Int32(d[i + 1]) << 16 | Int32(d[i + 2]) << 24) >> 8) / 8_388_608
+            }
+        }
+        r.start(); wait(0.1)
+        _ = roll(1)
+        check("armé, sans son : il attend, aucun fichier", r.state.phase == .waiting && takesOnDisk() == 0)
+        hm_button(UInt32(HB_PLAY), true); hm_button(UInt32(HB_PLAY), false)
+        var truth = roll(20)
+        check("PLAY : la prise part", r.state.phase == .running)
+        r.stop(); wait(0.1)
+        truth += roll(1); wait(0.3)
+        check("une seule prise rangée", got.count == 1 && takesOnDisk() == 1 && r.state.phase == .idle)
+        let s = got.first.map(samples) ?? []
+        // la prise commence quelque part dans ce qui a été joué : on cherche où, puis tout doit être identique
+        let start = stride(from: 0, to: min(truth.count, 44_100), by: 2).first { o in o + s.count <= truth.count && (0..<min(4000, s.count)).allSatisfy { truth[o + $0] == s[$0] } }
+        check("durée \(s.count / 2) trames", s.count / 2 > 19 * 44_100)
+        check("identique à la sortie, échantillon par échantillon", !s.isEmpty && start.map { o in s.indices.allSatisfy { truth[o + $0] == s[$0] } } == true)
+        let first = stride(from: 0, to: s.count, by: 2).first { abs(s[$0]) > 1e-4 || abs(s[$0 + 1]) > 1e-4 } ?? s.count
+        check("le premier coup arrive en moins de 10 ms (\(first / 2) trames)", first / 2 < 441)
+        if let u = got.first, let f = try? AVAudioFile(forReading: u) {
+            check("macOS le lit : \(f.fileFormat.sampleRate) Hz, \(f.fileFormat.channelCount) voies", Int(f.length) == s.count / 2)
+        } else { check("macOS le lit", false) }
+
+        // départ et arrêt dans la foulée, avant que le fil audio n'ait bougé
+        r.start(); r.stop(); wait(0.1); _ = roll(1); wait(0.2)
+        check("armer puis annuler : aucun fichier, prêt à repartir", r.state.phase == .idle && takesOnDisk() == 1)
+        r.start(); wait(0.1); _ = roll(2)
+        check("il repart", r.state.phase == .running)
+        // l'app se ferme pendant une prise : la machine tourne encore, comme dans la vraie app
+        let t = Timer(timeInterval: 0.01, repeats: true) { _ in _ = play(0.02) }
+        RunLoop.main.add(t, forMode: .common)
+        r.finish(); t.invalidate(); wait(0.1)
+        check("quitter en pleine prise la garde", got.count == 2 && samples(got[1]).count > 44_100)
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails
+    }
+    private static func takesOnDisk() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: Recorder.folder.path)) ?? []).count }
+
+    /// Un vrai aller-retour par CoreMIDI, avec le son en marche (muet) : notes, horloge, MIDI LEARN.
+    static func midi() -> Int32 {
+        setenv("HORTATOR_MUTE", "1", 1)
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        func wait(_ s: Double) { RunLoop.main.run(until: Date(timeIntervalSinceNow: s)) }
+        func peak(_ s: Double) -> Float { var l: Float = 0, r: Float = 0; hm_take_peaks(&l, &r); wait(s); hm_take_peaks(&l, &r); return max(l, r) }
+        hm_boot(nil)
+        let a = Audio(), m = MIDI(), kept = UserDefaults.standard.dictionaryRepresentation().filter { $0.key.hasPrefix("midi.") }
+        defer {
+            a.stop(); m.stop()
+            for k in ["midi.nom", "midi.id", "midi.aucune"] { UserDefaults.standard.set(kept[k], forKey: k) }
+        }
+        var client = MIDIClientRef(), source = MIDIEndpointRef(), id: Int32 = 0
+        MIDIClientCreateWithBlock("Essai" as CFString, &client, nil)
+        MIDISourceCreateWithProtocol(client, "Essai Hortator" as CFString, ._1_0, &source)
+        MIDIObjectGetIntegerProperty(source, kMIDIPropertyUniqueID, &id)
+        defer { MIDIClientDispose(client) }
+        func send(_ word: UInt32) {
+            var list = MIDIEventList(), w = word
+            let p = MIDIEventListInit(&list, ._1_0)
+            _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, p, mach_absolute_time(), 1, &w)
+            MIDIReceivedEventList(source, &list)
+        }
+        func voice(_ s: UInt32, _ d1: UInt32, _ d2: UInt32) { send(2 << 28 | s << 16 | d1 << 8 | d2) }
+        func real(_ s: UInt32) { send(1 << 28 | s << 16) }
+        a.start(); m.start()
+        m.choice = .one(id, "Essai Hortator")
+        wait(1)
+        check("silence avant la note", peak(0.4) < 0.001)
+        voice(0x99, 36, 110)
+        check("la note 36, canal 10, frappe la grosse caisse", peak(0.4) > 0.01)
+        check("le voyant l'a vue", hm_state().midi_seen == 1)
+        wait(2)
+        voice(0x90, 36, 110)
+        check("canal 1 : rien (la machine écoute le 10)", peak(0.4) < 0.001)
+        m.choice = .none; wait(0.3); voice(0x99, 36, 110)
+        check("aucune entrée : rien", peak(0.4) < 0.001)
+        m.choice = .one(id, "Essai Hortator"); wait(0.3)
+
+        // une rafale plus grosse que le tampon du firmware, puis une note : rien ne doit être jeté
+        for i in 0..<300 { voice(0xB9, 20, UInt32(i & 127)) }
+        voice(0x99, 36, 110)
+        check("300 messages d'un coup, puis une note : elle sonne", peak(0.6) > 0.01)
+
+        // horloge à 140, depuis un fil à part, départ et arrêt compris
+        hm_follow_clock(true); wait(0.3)
+        check("CLK suit le MIDI", hm_state().clock == 1)
+        let done = DispatchSemaphore(value: 0)
+        let th = Thread {
+            var t = mach_timebase_info(); mach_timebase_info(&t)
+            let tick = 60e9 / 140 / 24 * Double(t.denom) / Double(t.numer), t0 = Double(mach_absolute_time())
+            real(0xFA)
+            for i in 0..<Int(140.0 / 60 * 24 * 12) { mach_wait_until(UInt64(t0 + Double(i + 1) * tick)); real(0xF8) }
+            real(0xFC); done.signal()
+        }
+        th.qualityOfService = .userInteractive; th.start()
+        wait(4)
+        check("Start : la machine joue", hm_state().playing)
+        var seen = Set<UInt32>()
+        for _ in 0..<70 { wait(0.1); seen.insert(hm_state().bpm) }
+        check("horloge à 140 : tempo lu \(seen.sorted())", seen.allSatisfy { (139...141).contains($0) })
+        while done.wait(timeout: .now()) != .success { wait(0.05) }
+        wait(0.3)
+        check("Stop : elle s'arrête", !hm_state().playing)
+        hm_follow_clock(false); wait(0.3)
+        check("retour à son propre tempo", hm_state().clock == 0)
+
+        // MIDI LEARN, comme au manuel : GLO tenu + sol4, tourner KNOB 2 sur EDIT, envoyer un CC
+        func press(_ b: Int) { hm_button(UInt32(b), true); wait(0.08); hm_button(UInt32(b), false); wait(0.2) }
+        press(HB_EDIT)
+        hm_button(UInt32(HB_GLO), true); wait(0.6); hm_key(14, true); wait(0.1); hm_key(14, false); wait(0.2); hm_button(UInt32(HB_GLO), false); wait(0.3)
+        hm_encoder(UInt32(HE_K2), 1); wait(0.3)
+        voice(0xB0, 74, 64); wait(0.3)
+        press(HB_OCTUP); wait(4)
+        voice(0xB0, 74, 0); wait(4)
+        let low = screen()
+        voice(0xB0, 74, 127); wait(4)
+        let high = screen()
+        voice(0xB0, 74, 0); wait(4)
+        check("MIDI LEARN : le CC 74 tourne le réglage appris", low != high && similar(low, screen()))
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails
+    }
+
+    static func snapshot(_ path: String) -> Int32 {
+        hm_boot(nil)
+        let desk = Desk(frame: CGRect(origin: .zero, size: Desk.design)), v = desk.machine
+        let w = NSWindow(contentRect: desk.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = desk
+        v.output = "Haut-parleurs du Mac"; v.input = "Toutes les entrées"
+        _ = play(0.5); tap(HB_PLAY); _ = play(2.3)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))   // les ondes des prises se lisent à part
+        _ = play(0.5)
+        v.tick()
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(desk.bounds.width) * 2, pixelsHigh: Int(desk.bounds.height) * 2, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return 1 }
+        rep.size = desk.bounds.size
+        desk.cacheDisplay(in: desk.bounds, to: rep)
+        do { try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path)) } catch { print(error); return 1 }
+        return 0
+    }
+}
