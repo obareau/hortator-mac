@@ -1,11 +1,17 @@
 # Hortator pour Mac
 
 La boîte à rythmes [Hortator](https://github.com/deadactive/hortator) (firmware du M-VAVE FM-1, par DEADACTIVE) en app macOS native.
-Portage non officiel. Le firmware d'origine est compilé tel quel : mêmes sons, mêmes écrans, mêmes projets.
+Portage non officiel, sans lien avec DEADACTIVE, Hügelton Instruments ni M-VAVE. Le firmware d'origine est compilé tel quel : mêmes sons, mêmes écrans, mêmes projets.
 
 ![La machine](docs/hortator.png)
 
 macOS 12.3 ou plus récent. Aucune dépendance, aucune page web : AppKit, Core Audio et le C d'origine.
+
+## Installer
+
+Télécharger le zip de la [dernière version](https://github.com/obareau/hortator-mac/releases/latest), le décompresser et glisser **Hortator.app** dans Applications. Apple Silicon ou Intel.
+
+L'app est signée « ad hoc », sans notarisation Apple : macOS bloque la première ouverture. Essayer de l'ouvrir une fois, puis aller dans Réglages Système → Confidentialité et sécurité → **Ouvrir quand même**. Sous macOS 12 à 14, clic droit → **Ouvrir** suffit.
 
 ## Jouer
 
