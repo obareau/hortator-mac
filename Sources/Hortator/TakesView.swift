@@ -149,7 +149,8 @@ final class TakesView: NSView, NSDraggingSource {
         let same = playing === t
         player?.stop(); player = nil; playing = nil
         needsDisplay = true
-        guard !same, let p = try? AVAudioPlayer(contentsOf: t.url) else { return }
+        guard !same else { return }
+        guard let p = try? AVAudioPlayer(contentsOf: t.url) else { return reload() }     // déplacée ou effacée ailleurs
         p.currentDevice = outputUID?()
         p.volume = muted ? 0 : 1
         if p.play() { player = p; playing = t }
