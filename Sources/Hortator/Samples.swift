@@ -133,7 +133,8 @@ struct Source {
     let name: String, x: [Float], hz: Double
 
     init(name: String, x: [Float], hz: Double) { self.name = name; self.x = x; self.hz = hz }
-    init(_ url: URL) throws {
+    /// trim faux : une boucle garde ses silences, son tempo en dépend.
+    init(_ url: URL, trim: Bool = true) throws {
         let title = url.deletingPathExtension().lastPathComponent
         name = title.hasPrefix("Hortator ") ? "PRISE" : title
         let f = try AVAudioFile(forReading: url), format = f.processingFormat
@@ -150,6 +151,7 @@ struct Source {
         guard peak > 1e-5, let a = m.firstIndex(where: { abs($0) > peak * 0.003 }), let z = m.lastIndex(where: { abs($0) > peak * 0.001 }) else {
             throw Failure(errorDescription: "Le fichier est silencieux.")
         }
+        guard trim else { x = m.map { $0 / peak }; return }
         x = m[max(0, a - Int(hz / 2000))...z].map { $0 / peak }
     }
     /// Ses octets, codé à cette fréquence (jamais au-dessus de la sienne).
@@ -180,7 +182,7 @@ struct Source {
 /// Les trois jeux USR, et leur écriture dans la machine. Fil principal.
 final class SampleBank {
     private(set) var sets: [[Sample]] = [[], [], []]
-    private var past: [(Int, [Sample])] = []
+    private var past: [(set: Int, slots: [Sample], loop: Bool)] = []
     private(set) var busy = false
     var onChange: (() -> Void)?
     private let work = DispatchQueue(label: "hortator.samples", qos: .userInitiated)
@@ -192,7 +194,16 @@ final class SampleBank {
     }
     func free(_ k: Int) -> Int { max(0, SampleSet.room[k] - SampleSet.bytes(sets[k])) }
     var canUndo: Bool { !past.isEmpty && !busy }
-    func undo() { if canUndo, let (k, s) = past.last { put(k, s, remember: false) { if $0 == nil { self.past.removeLast() } } } }
+    func undo() { 
+        guard canUndo, let was = past.last else { return }
+        put(was.set, was.slots, remember: false) { e in
+            guard e == nil else { return }
+            self.past.removeLast()
+            if was.loop { _ = hm_loop_undo() }
+        }
+    }
+    /// La dernière écriture a aussi changé la piste : l'annulation la rendra.
+    func markLoop() { if !past.isEmpty { past[past.count - 1].loop = true } }
 
     /// Écrit le jeu dans la machine ; `done` reçoit l'erreur, ou nil.
     func put(_ k: Int, _ slots: [Sample], remember: Bool = true, _ done: ((String?) -> Void)? = nil) {
@@ -214,7 +225,7 @@ final class SampleBank {
             t.invalidate()
             self.busy = false
             if r == 1 {
-                if remember { self.past.append((k, self.sets[k])) }
+                if remember { self.past.append((k, self.sets[k], false)) }
                 self.sets[k] = slots
             }
             done?(r == 1 ? nil : late ? "La machine ne répond pas." : "La machine a refusé ce jeu.")
@@ -257,6 +268,29 @@ final class SampleBank {
             }
         }
     }
+    /// Combien de tranches entrent dans le jeu k, à la suite, et à quelle fréquence. Toutes si possible, la qualité baisse d'abord.
+    func plan(_ parts: [Source], in k: Int) -> (count: Int, hz: Double)? {
+        let base = sets[k], fixed = base.reduce(0) { $0 + $1.data.count }
+        var n = min(parts.count, SampleSet.most - base.count)
+        while n > 0 {
+            let total = base.count + n, head = fixed + (total > 1 ? 389 * total + 5 : 0)
+            if let r = Source.rates.first(where: { r in head + parts[0..<n].reduce(0) { $0 + $1.size(at: r) } <= SampleSet.room[k] }) { return (n, min(r, parts[0].hz)) }
+            n -= 1
+        }
+        return nil
+    }
+    /// Range les tranches à la suite du jeu k ; `done` reçoit la première case, ou l'erreur.
+    func append(_ parts: [Source], to k: Int, _ done: @escaping (_ first: Int, _ problem: String?) -> Void) {
+        guard !busy else { return done(0, "Une écriture est déjà en cours.") }
+        guard let p = plan(parts, in: k) else { return done(0, "USR\(k + 1) est plein.") }
+        let base = sets[k]
+        busy = true
+        work.async {
+            let fresh = parts[0..<p.count].map { $0.sample(at: p.hz) }
+            DispatchQueue.main.async { self.busy = false; self.put(k, base + fresh) { done(base.count, $0) } }
+        }
+    }
+
     /// Le même son à une fréquence plus basse, pour gagner de la place.
     static func lighter(_ s: Sample, _ hz: Double) -> Sample {
         Source(name: s.name, x: ADPCM.decode(s.data, s.count).pcm.map { Float($0) / 32767 }, hz: s.hz).sample(at: hz)

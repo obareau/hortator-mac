@@ -20,6 +20,8 @@ final class TakesView: NSView, NSDraggingSource {
     let samples = SamplesView(frame: .zero)
     let recorder = Recorder()
     var onHint: ((String?) -> Void)?
+    /// Une nouvelle à lire : le survol ne l'efface pas tout de suite.
+    var onSay: ((String) -> Void)?
     /// La carte son de la machine, pour que l'écoute sorte au même endroit.
     var outputUID: (() -> String?)?
     var muted = false
@@ -34,6 +36,7 @@ final class TakesView: NSView, NSDraggingSource {
         recorder.onTake = { [weak self] _ in self?.reload(); self?.scroll = 0 }
         samples.isHidden = true
         samples.onHint = { [weak self] in self?.onHint?($0) }
+        samples.onSay = { [weak self] in self?.onSay?($0) }
         samples.play = { [weak self] d in
             guard let self, let p = try? AVAudioPlayer(data: d) else { return nil }
             p.currentDevice = self.outputUID?()
@@ -318,11 +321,13 @@ final class TakesView: NSView, NSDraggingSource {
 final class Desk: NSView {
     static let design = CGSize(width: PanelView.design.width, height: PanelView.design.height + TakesView.design.height)
     let machine = PanelView(frame: CGRect(origin: .zero, size: PanelView.design)), shelf = TakesView(frame: CGRect(origin: .zero, size: TakesView.design))
+    private var said = -10.0
     override init(frame: NSRect) {
         super.init(frame: frame)
         addSubview(machine); addSubview(shelf)
         registerForDraggedTypes([.fileURL])
-        shelf.onHint = { [weak self] h in self?.machine.guestHint = h }
+        shelf.onHint = { [weak self] h in if let self, CACurrentMediaTime() > self.said + 5 { self.machine.guestHint = h } }
+        shelf.onSay = { [weak self] s in self?.said = CACurrentMediaTime(); self?.machine.guestHint = s }
         place()
     }
     required init?(coder: NSCoder) { fatalError() }

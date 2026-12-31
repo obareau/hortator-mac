@@ -41,6 +41,18 @@ Glisser des fichiers (WAV, AIFF, MP3, M4A…) n'importe où sur la fenêtre les 
 - Chaque son est passé en mono, ses silences coupés, son volume poussé au maximum, puis codé en 4 bits comme sur la machine.
 - La place est celle du FM-1 : 80 Ko pour USR1, 48 Ko pour USR2 et USR3, soit environ 3,6 s et 2,2 s en pleine qualité. Un lot trop gros est ramené à 32, 22, 16 ou 11 kHz ; déposer les sons d'un même kit ensemble les répartit au mieux.
 
+### Découper une boucle
+
+![L'établi](docs/etabli.png)
+
+Un seul fichier déposé, d'au moins une seconde et avec plusieurs coups, s'ouvre sur l'établi (sinon : clic droit sur une case, « Découper… »).
+
+- **COUPS** coupe sur les frappes, le bouton rond règle la sensibilité ; **TEMPS** coupe à chaque 1/4, 1/8 ou 1/16 ; **ÉGAL** fait 2 à 16 tranches.
+- Sur l'onde : un clic écoute une tranche, un glisser déplace une coupe, un double-clic en ajoute ou en enlève une.
+- Le tempo est trouvé tout seul. S'il est au double ou à la moitié : ÷2 et ×2.
+- **RANGER** met une tranche par case. **REJOUER** les range et remplace le motif de la piste choisie par la boucle (modèle SAMPL, PLAY sur CHOP), écarts à la grille compris. ⌘Z rend le motif et le jeu d'avant. **ENTIER** ne découpe pas.
+- Un jeu contient 16 tranches : d'une boucle plus longue, seules les premières entrent, et le motif s'arrête à la mesure. Le tempo du projet n'est pas changé.
+
 Les jeux sont communs aux quatre projets. Sur la machine : modèle SAMPL, SET sur USR1 à USR3, puis SLOT.
 
 ## MIDI
@@ -54,7 +66,7 @@ Les autres apps peuvent aussi envoyer au port virtuel « Hortator », toujours o
 
 ## Pas encore là
 
-Sortie MIDI, prises piste par piste, découpe d'une boucle en tranches, projets en fichiers séparés, Bluetooth et audio USB de la vraie machine.
+Sortie MIDI, prises piste par piste, projets en fichiers séparés, Bluetooth et audio USB de la vraie machine.
 
 ## Construire
 
@@ -62,7 +74,7 @@ Sortie MIDI, prises piste par piste, découpe d'une boucle en tranches, projets 
 bash build_app.sh --install
 ```
 
-Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware.
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde.
 Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
 
 - `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.

@@ -29,9 +29,11 @@ uint32_t eng_clock_source(void), eng_bpm(void), eng_track(void);
 void eng_sample_silence(uint32_t k);
 int eng_sample_write(uint32_t k, const uint8_t *img, uint32_t n);
 void eng_sample_assign(uint32_t k, uint32_t slot);
+int eng_loop(uint32_t set, uint32_t len, const int8_t *chop, const int8_t *micro);
+int eng_loop_undo(void);
 
 /* ---- la file des gestes : plusieurs fils écrivent (sous verrou), le fil audio lit */
-enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN };
+enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN, EV_LOOP, EV_UNLOOP };
 typedef struct { uint32_t kind, id; int32_t value; uint64_t time; } event_t;
 #define EVENTS 1024u
 static event_t ev[EVENTS];
@@ -159,6 +161,29 @@ bool hm_sample_write(uint32_t k, const uint8_t *image, uint32_t n)
 }
 int hm_sample_result(void) { return atomic_load_explicit(&smp_result, memory_order_acquire); }
 void hm_sample_assign(uint32_t k, uint32_t slot) { if (k < 3u && slot < 16u) push(EV_ASSIGN, k, (int32_t)slot); }
+static int8_t loop_chop[64], loop_micro[64];
+static _Atomic int loop_result = 1;
+static bool loop_push(uint32_t kind, uint32_t k, uint32_t n, const int8_t *chop, const int8_t *micro)
+{
+    os_unfair_lock_lock(&smp_lock);
+    bool ok = atomic_load_explicit(&loop_result, memory_order_acquire) != 0;
+    if (ok) {
+        if (n) {
+            memcpy(loop_chop, chop, n);
+            memcpy(loop_micro, micro, n);
+        }
+        atomic_store_explicit(&loop_result, 0, memory_order_release);
+        push(kind, k, (int32_t)n);
+    }
+    os_unfair_lock_unlock(&smp_lock);
+    return ok;
+}
+bool hm_loop_write(uint32_t k, uint32_t n, const int8_t *chop, const int8_t *micro)
+{
+    return k < 3u && n && n <= 64u && loop_push(EV_LOOP, k, n, chop, micro);
+}
+bool hm_loop_undo(void) { return loop_push(EV_UNLOOP, 0, 0, 0, 0); }
+int hm_loop_result(void) { return atomic_load_explicit(&loop_result, memory_order_acquire); }
 static void sample_step(uint32_t n)
 {
     if (!smp_wait)
@@ -192,6 +217,8 @@ static void take_events(uint32_t done)
             break;
         case EV_SAMPLE: eng_sample_silence(e.id); smp_wait = 1024; break;
         case EV_ASSIGN: eng_sample_assign(e.id, (uint32_t)e.value); break;
+        case EV_LOOP: atomic_store_explicit(&loop_result, eng_loop(e.id, (uint32_t)e.value, loop_chop, loop_micro) ? 1 : -1, memory_order_release); break;
+        case EV_UNLOOP: atomic_store_explicit(&loop_result, eng_loop_undo() ? 1 : -1, memory_order_release); break;
         case EV_CLOCK: eng_clock(e.value); break;
         }
     }

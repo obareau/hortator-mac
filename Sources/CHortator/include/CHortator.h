@@ -46,9 +46,17 @@ bool hm_sample_write(uint32_t k, const uint8_t *image, uint32_t n);     /* n 0 :
 int hm_sample_result(void);             /* 0 en cours, 1 fait, -1 refusé par la machine */
 void hm_sample_read(uint32_t k, uint8_t *image);        /* HM_SAMPLE octets */
 void hm_sample_assign(uint32_t k, uint32_t slot);       /* sur la piste choisie */
+/* La piste choisie rejoue une boucle découpée : pas i (1/16) -> case chop[i] (-1 : rien), décalée de micro[i] centièmes de pas. */
+bool hm_loop_write(uint32_t k, uint32_t steps, const int8_t *chop, const int8_t *micro);
+bool hm_loop_undo(void);                /* rend à la piste ce qu'elle jouait */
+int hm_loop_result(void);               /* 0 en cours, 1 fait, -1 refusé */
 
 hm_state_t hm_state(void);
 void hm_screen(uint16_t *rgb565);       /* 240 x 240 */
 void hm_take_peaks(float *left, float *right);  /* le plus fort depuis le dernier appel */
 bool hm_take_flash(uint8_t *flash);     /* vrai si la mémoire a changé depuis le dernier appel : elle est copiée */
 const char *hm_version(void);
+
+/* pour les vérifications seulement, sans fil audio en marche */
+void eng_test_mute(uint32_t track);     /* bascule */
+void eng_test_bpm(uint32_t bpm);

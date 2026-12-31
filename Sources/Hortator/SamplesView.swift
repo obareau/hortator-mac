@@ -7,7 +7,11 @@ import CHortator
 final class SamplesView: NSView {
     static let design = CGSize(width: 930, height: 88)
     let bank = SampleBank()
+    lazy var bench = ChopView(bank)
+    private var whole: (() -> Void)?
     var onHint: ((String?) -> Void)?
+    /// Une nouvelle à lire : le survol ne l'efface pas tout de suite.
+    var onSay: ((String) -> Void)?
     var play: ((Data) -> AVAudioPlayer?)?
     private(set) var set = 0
     private var waves: [[[Float]]] = [[], [], []]
@@ -18,6 +22,28 @@ final class SamplesView: NSView {
         super.init(frame: frame)
         bank.onChange = { [weak self] in self?.refresh() }
         bank.load()
+        bench.isHidden = true
+        bench.onHint = { [weak self] in self?.onHint?($0) }
+        bench.onSay = { [weak self] in self?.onSay?($0) }
+        bench.play = { [weak self] in self?.play?($0) }
+        bench.onClose = { [weak self] in self?.bench.isHidden = true; self?.needsDisplay = true }
+        bench.onWhole = { [weak self] in let w = self?.whole; self?.bench.close(); w?() }
+        addSubview(bench)
+    }
+    override func setFrameSize(_ s: NSSize) {
+        super.setFrameSize(s)
+        bench.frame = CGRect(x: 152 * scale, y: 0, width: ChopView.design.width * scale, height: ChopView.design.height * scale)
+    }
+    /// Ouvre l'établi. Les tranches iront dans la cartouche affichée si elle est vide, sinon dans une vide, sinon à la suite.
+    func open(_ s: Source, whole: @escaping () -> Void) {
+        stop()
+        self.whole = whole
+        if !bank.sets[set].isEmpty, let k = bank.sets.firstIndex(where: \.isEmpty) { set = k }
+        bench.set = set
+        bench.open(s)
+        bench.isHidden = false
+        needsDisplay = true
+        onSay?("\(s.name) sur l'établi · clic : écouter une tranche · RANGER ou REJOUER quand les coupes te vont")
     }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
@@ -32,9 +58,11 @@ final class SamplesView: NSView {
                 return Float(pcm[min(a, pcm.count - 1)..<min(b, pcm.count)].reduce(0) { max($0, abs(Int($1))) }) / 32768
             }
         } }
+        bench.refresh()
         needsDisplay = true
     }
     func tick() {
+        bench.tick()
         if let p = player, !p.isPlaying { player = nil; playing = nil; needsDisplay = true }
         if player != nil { needsDisplay = true }
     }
@@ -54,13 +82,13 @@ final class SamplesView: NSView {
     override func mouseDown(with e: NSEvent) {
         let p = point(e)
         if e.modifierFlags.contains(.control) { return rightMouseDown(with: e) }
-        if let k = cartridge(at: p) { set = k; needsDisplay = true; return }
+        if let k = cartridge(at: p) { set = k; bench.set = k; needsDisplay = true; return }
         guard let i = filled(p) else { return }
         if e.clickCount == 2 { assign(i) } else if e.clickCount == 1 { listen(i) }
     }
     private func assign(_ i: Int) {
         hm_sample_assign(UInt32(set), UInt32(i))
-        onHint?("\(bank.sets[set][i].name) est sur la piste \(hm_state().track + 1)")
+        onSay?("\(bank.sets[set][i].name) est sur la piste \(hm_state().track + 1)")
     }
     /// Le son tel que la machine le joue.
     func listen(_ i: Int) {
@@ -98,12 +126,18 @@ final class SamplesView: NSView {
     override func mouseExited(with e: NSEvent) { onHint?(nil) }
 
     override func rightMouseDown(with e: NSEvent) {
-        guard let i = filled(point(e)), !bank.busy else { return }
-        let m = NSMenu(), s = bank.sets[set][i], k = set
+        let p = point(e), m = NSMenu()
+        guard !bank.busy else { return }
         func add(_ title: String, _ on: Bool = true, to menu: NSMenu? = nil, _ f: @escaping () -> Void) {
             let item = NSMenuItem(title: title, action: on ? #selector(run) : nil, keyEquivalent: "")
             item.target = self; item.representedObject = f; (menu ?? m).addItem(item)
         }
+        if let k = cartridge(at: p) {
+            add("Vider USR\(k + 1)", !bank.sets[k].isEmpty) { self.empty(k) }
+            return NSMenu.popUpContextMenu(m, with: e, for: self)
+        }
+        guard let i = filled(p) else { return }
+        let s = bank.sets[set][i], k = set
         add("Mettre sur la piste \(hm_state().track + 1)") { self.assign(i) }
         m.addItem(.separator())
         add("Renommer…") { self.rename(i) }
@@ -114,6 +148,7 @@ final class SamplesView: NSView {
             add(String(format: "%.0f kHz : %.1f Ko au lieu de %.1f", r / 1000, Double(s.data.count) / 1024 * r / s.hz, Double(s.data.count) / 1024), to: sub) { self.edit(k) { $0[i] = SampleBank.lighter(s, r) } }
         }
         if !lower.isEmpty { parent.submenu = sub; m.addItem(parent) }
+        add("Découper…") { self.open(Source(name: s.name, x: ADPCM.decode(s.data, s.count).pcm.map { Float($0) / 32767 }, hz: s.hz)) {} }
         m.addItem(.separator())
         add("Retirer") { self.remove(i) }
         NSMenu.popUpContextMenu(m, with: e, for: self)
@@ -147,6 +182,13 @@ final class SamplesView: NSView {
         }
         edit(set) { $0.remove(at: i) }
     }
+    private func empty(_ k: Int) {
+        let a = NSAlert()
+        a.messageText = "Vider USR\(k + 1) ?"
+        a.informativeText = "Ses \(bank.sets[k].count) sons quittent la machine. Les pistes de tous les projets qui les utilisent se tairont. ⌘Z annule."
+        a.addButton(withTitle: "Vider"); a.addButton(withTitle: "Annuler")
+        if a.runModal() == .alertFirstButtonReturn { edit(k) { $0 = [] } }
+    }
     static func alert(_ title: String, _ text: String) {
         let a = NSAlert()
         a.messageText = title; a.informativeText = text
@@ -162,11 +204,24 @@ final class SamplesView: NSView {
     func dragEnded() { target = nil; needsDisplay = true }
     func drop(_ urls: [URL], _ done: (() -> Void)? = nil) {
         let t = target ?? (set, nil)
-        target = nil; set = t.set
+        target = nil; set = t.set; bench.set = t.set
+        if !bench.isHidden { bench.close() }
         stop(); needsDisplay = true
-        onHint?("je prépare \(urls.count) son\(urls.count > 1 ? "s" : "")…")
+        onSay?("je prépare \(urls.count) son\(urls.count > 1 ? "s" : "")…")
+        // un seul fichier, long et plein de coups : c'est une boucle, elle passe par l'établi
+        guard urls.count == 1, t.cell == nil, let url = urls.first else { return add(urls, t, done) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let s = try? Source(url, trim: false), loop = s.map { Double($0.x.count) / $0.hz >= 1 && Chop.hits($0.x, $0.hz, 50).count >= 3 } ?? false
+            DispatchQueue.main.async {
+                guard let s, loop else { return self.add(urls, t, done) }
+                self.open(s) { self.add(urls, (self.set, nil), nil) }
+                done?()
+            }
+        }
+    }
+    private func add(_ urls: [URL], _ t: (set: Int, cell: Int?), _ done: (() -> Void)?) {
         bank.add(urls, to: t.set, at: urls.count == 1 ? t.cell : nil) { [weak self] n, problems in
-            self?.onHint?(n > 0 ? "\(n) son\(n > 1 ? "s" : "") dans USR\(t.set + 1) · double-clic : sur la piste choisie · ⌘Z annule" : nil)
+            if n > 0 { self?.onSay?("\(n) son\(n > 1 ? "s" : "") dans USR\(t.set + 1) · double-clic : sur la piste choisie · ⌘Z annule") } else { self?.onHint?(nil) }
             self?.needsDisplay = true
             done?()
             if !problems.isEmpty, done == nil { SamplesView.alert(n > 0 ? "Des sons n'ont pas été ajoutés." : "Rien n'a été ajouté.", problems.prefix(8).joined(separator: "\n")) }
@@ -180,7 +235,7 @@ final class SamplesView: NSView {
         Ink.black.setFill(); bounds.fill()
         g.saveGState(); g.scaleBy(x: scale, y: scale)
         for k in 0..<3 { drawCartridge(k) }
-        for i in 0..<16 { drawCell(i) }
+        if bench.isHidden { for i in 0..<16 { drawCell(i) } }
         g.restoreGState()
     }
     private func drawCartridge(_ k: Int) {

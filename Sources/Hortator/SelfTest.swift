@@ -287,6 +287,125 @@ enum SelfTest {
         return fails
     }
 
+    /// Une boucle dont on connaît chaque coup : retrouvée, rangée, puis rejouée par le firmware au même endroit.
+    static func chops() -> Int32 {
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        // 2 mesures à 97 BPM, des coups francs, certains à côté de la grille
+        let hz = 44_100.0, bpm = 97.0, step = hz * 60 / bpm / 4, n = Int((step * 32).rounded())
+        let places = [0, 2.3, 4, 7, 8.2, 10, 12, 14.7, 16, 18, 20.2, 23, 24, 26.3, 28, 30], at = places.map { Int(($0 * step).rounded()) }
+        var x = [Float](repeating: 0, count: n)
+        for (i, a) in at.enumerated() {
+            let f = [60.0, 900, 220, 3000][i % 4]
+            for k in 0..<min(n - a, Int(hz * 0.12)) { x[a + k] += Float(0.8 * sin(2 * .pi * f * (Double(k) + 0.5) / hz) * exp(-Double(k) / hz * 40)) }
+        }
+        var c = Chop(Source(name: "Break d'essai", x: x, hz: hz))
+        check("tempo : \(c.tempo), 97 attendu, \(c.whole) temps", abs(c.tempo - 97) < 0.1 && c.whole == 8)
+        let far = zip(c.cuts, at.dropFirst()).map { abs($0 - $1) }.max() ?? .max
+        check("les 15 coups après le premier : \(c.cuts.count) trouvés, au pire à \(far) échantillons", c.cuts.count == 15 && far < 90)
+        c.method = .equal; c.parts = 8
+        check("8 tranches égales", c.slices.count == 8)
+        c.method = .beats; c.division = 8
+        check("tous les 1/8 : \(c.slices.count) tranches", c.slices.count == 16)
+        c.setTempo(48.5)
+        check("tempo divisé par deux : \(c.slices.count) tranches", c.slices.count == 8)
+        c.setTempo(97); c.method = .hits
+        let p = c.pattern(count: 16, first: 0)
+        check("motif de 32 pas, coups et décalages justes", p.chop.count == 32 && (0..<16).allSatisfy { i in
+            p.chop.firstIndex(of: Int8(i)).map { abs(Double($0) + Double(p.micro[$0]) / 100 - places[i]) < 0.03 } ?? false
+        })
+        let half = c.pattern(count: 9, first: 3)
+        check("9 tranches sur 16 : le motif s'arrête à la mesure (\(half.chop.count) pas)", half.chop.count == 32 || half.chop.count == 16)
+
+        hm_boot(nil); _ = play(0.5)
+        var flash = [UInt8](repeating: 0, count: Int(HM_FLASH))
+        _ = hm_take_flash(&flash)
+        func pump(_ until: () -> Bool) {
+            let end = Date(timeIntervalSinceNow: 20)
+            while !until(), Date() < end { _ = play(0.03); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005)) }
+        }
+        // des locks et un motif existants, qui doivent revenir après annulation
+        tap(HB_PLAY); _ = play(2); tap(HB_PLAY); _ = play(5)       // la machine laisse à l'écran la trace d'une lecture
+        let before = screen()
+        let bank = SampleBank(), view = ChopView(bank)
+        bank.load()
+        view.open(c.source)
+        var answer: String??
+        view.store(true) { answer = .some($0) }
+        pump { answer != nil }
+        _ = play(0.5)
+        check("REJOUER : rangé et posé", answer == .some(.none) && bank.sets[0].count == 16 && hm_state().unsaved & 1 == 1)
+
+        // seule la piste 1 joue ; le projet passe au tempo de la boucle
+        for k in 1..<8 { eng_test_mute(UInt32(k)) }
+        eng_test_bpm(97)
+        _ = play(1)
+        var out: [Float] = [], l = [Float](repeating: 0, count: 256), r = l
+        hm_button(UInt32(HB_PLAY), true); hm_button(UInt32(HB_PLAY), false)
+        for _ in 0..<Int((step * 34) / 256) { hm_render(&l, &r, 256, 0); out += l }
+        tap(HB_PLAY)
+        let heard = Chop.hits([Float](repeating: 0, count: 4410) + out, hz, 50).map { $0 - 4410 }
+        let zero = heard.first ?? 0
+        // chaque coup de la boucle doit avoir un coup entendu, au même instant
+        let errors = at.map { a in heard.map { abs($0 - zero - a) }.min() ?? .max }
+        check("la machine rejoue les 16 coups à leur place : au pire \(String(format: "%.1f", Double(errors.max() ?? 0) / 44.1)) ms", (errors.max() ?? .max) < 353)
+
+        bank.undo(); pump { !bank.busy && hm_loop_result() != 0 }
+        eng_test_bpm(120); for k in 1..<8 { eng_test_mute(UInt32(k)) }
+        _ = play(5)
+        check("annuler : le jeu est vide", bank.sets[0].isEmpty)
+        check("annuler : le projet est exactement celui d'avant", hm_state().unsaved & 1 == 0)
+        check("annuler : l'écran aussi", similar(screen(), before))
+        // le trajet de l'app : un fichier déposé sur la fenêtre, l'établi, des gestes de souris, REJOUER, ⌘Z
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("Boucle essai \(UUID().uuidString.prefix(4)).wav")
+        defer { try? FileManager.default.removeItem(at: u) }
+        let pad = [Float](repeating: 0, count: 2200), long = pad + x + pad       // le blanc d'un MP3
+        if let f = try? WavFile(u) { long.flatMap { [$0, $0] }.withUnsafeBufferPointer { try? f.write($0) }; try? f.close() }
+        let desk = Desk(frame: CGRect(origin: .zero, size: Desk.design)), w = NSWindow(contentRect: desk.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = desk
+        desk.shelf.muted = true; desk.shelf.drawer = .samples
+        let v = desk.shelf.samples, b = v.bench
+        func click(_ p: CGPoint, _ count: Int = 1, to q: CGPoint? = nil) {
+            func e(_ t: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: t, location: b.convert(p, to: nil), modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)!
+            }
+            b.mouseDown(with: e(.leftMouseDown, p))
+            if let q { b.mouseDragged(with: e(.leftMouseDragged, q)) }
+            b.mouseUp(with: e(.leftMouseUp, q ?? p))
+        }
+        v.drop([u]); pump { !b.isHidden }
+        check("la boucle déposée s'ouvre sur l'établi", !b.isHidden && b.chop?.cuts.count == 16)
+        check("tempo malgré le blanc : \(b.chop?.tempo ?? 0)", b.chop?.tempo == 97)
+        let count = b.chop?.cuts.count ?? 0
+        click(CGPoint(x: 27, y: 40), 2)
+        check("double-clic : une coupe de plus", b.chop?.cuts.count == count + 1)
+        click(CGPoint(x: 27, y: 40), 2)
+        check("double-clic dessus : enlevée", b.chop?.cuts.count == count)
+        let c1 = b.chop!.cuts[2], px = CGFloat(c1) / CGFloat(long.count) * 490
+        click(CGPoint(x: px, y: 40), to: CGPoint(x: px + 6, y: 40))
+        check("glisser : la coupe bouge", b.chop!.cuts[2] > c1 && b.chop!.cuts.count == count)
+        click(CGPoint(x: 750, y: 26), to: CGPoint(x: 750, y: 6))
+        check("le bouton rond : sensibilité \(Int(b.chop!.sensitivity))", b.chop!.sensitivity == 70)
+        click(CGPoint(x: ChopView.box(.half).midX, y: ChopView.box(.half).midY)); click(CGPoint(x: ChopView.box(.double).midX, y: ChopView.box(.double).midY))
+        check("÷2 puis ×2", b.chop?.tempo == 97)
+        let old = v.bank.sets[0].count
+        click(CGPoint(x: ChopView.box(.replay).midX, y: ChopView.box(.replay).midY)); pump { b.isHidden }
+        check("REJOUER d'un clic : 16 tranches, message « \(desk.machine.guestHint ?? "") »", old == 0 && v.bank.sets[0].count == 16 && desk.machine.guestHint?.contains("projet à 120") == true)
+        v.bank.undo(); pump { !v.bank.busy && hm_loop_result() != 0 }; _ = play(1)
+        check("⌘Z : tout est rendu", v.bank.sets[0].isEmpty && hm_state().unsaved & 1 == 0)
+        // un vrai fichier : HORTATOR_BOUCLES=<dossier>
+        if let d = ProcessInfo.processInfo.environment["HORTATOR_BOUCLES"] {
+            for u in ((try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: d), includingPropertiesForKeys: nil)) ?? []).sorted(by: { $0.path < $1.path }) {
+                guard let s = try? Source(u, trim: false) else { continue }
+                let t0 = Date(), k = Chop(s), ms = Int(Date().timeIntervalSince(t0) * 1000)
+                let parts = k.slices.enumerated().map { k.part($1, $0) }, plan = bank.plan(parts, in: 0)
+                print("     ", u.lastPathComponent, String(format: "%.2f s", Double(s.x.count) / s.hz), k.tempo, "BPM", k.whole, "temps,", k.slices.count, "tranches,", plan?.count ?? 0, "rangées à", Int(plan?.hz ?? 0), "Hz,", k.pattern(count: plan?.count ?? 0, first: 0).chop.count, "pas,", ms, "ms")
+            }
+        }
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails
+    }
+
     /// Un vrai aller-retour par CoreMIDI, avec le son en marche (muet) : notes, horloge, MIDI LEARN.
     static func midi() -> Int32 {
         setenv("HORTATOR_MUTE", "1", 1)
@@ -382,6 +501,7 @@ enum SelfTest {
         _ = play(0.5); tap(HB_PLAY); _ = play(2.3)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))   // les ondes des prises se lisent à part
         if CommandLine.arguments.contains("--samples") { desk.shelf.drawer = .samples }
+        if let i = CommandLine.arguments.firstIndex(of: "--boucle"), let s = try? Source(URL(fileURLWithPath: CommandLine.arguments[i + 1]), trim: false) { desk.shelf.samples.open(s) {} }
         _ = play(0.5)
         v.tick()
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(desk.bounds.width) * 2, pixelsHigh: Int(desk.bounds.height) * 2, bitsPerSample: 8,
