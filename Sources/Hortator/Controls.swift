@@ -16,7 +16,7 @@ enum Panel {
     static let vu = CGRect(x: 846, y: 172, width: 308, height: 30)
     static let buttonTray = CGRect(x: 834, y: 220, width: 332, height: 122)
     static let octTray = CGRect(x: 66, y: 346, width: 298, height: 60)
-    static let input = CGRect(x: 834, y: 378, width: 332, height: 24)
+    static let input = CGRect(x: 834, y: 378, width: 163, height: 24), send = CGRect(x: 1003, y: 378, width: 163, height: 24)
     static let output = CGRect(x: 834, y: 407, width: 332, height: 24)
     static let flip = CGRect(x: 834, y: 18, width: 332, height: 26)       // le même endroit sur les deux faces
     static let keyTray = CGRect(x: 28, y: 440, width: 1144, height: 296)

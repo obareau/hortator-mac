@@ -21,6 +21,8 @@ typedef struct {
     uint32_t bpm;
     uint32_t track;             /* la piste choisie, 0..7 */
     uint32_t midi_seen;         /* messages MIDI reçus depuis l'ouverture (hors horloge) */
+    uint32_t midi_sent;         /* notes envoyées */
+    bool sends_clock;           /* GLO SYNC : l'horloge part avec les notes */
 } hm_state_t;
 
 void hm_boot(const uint8_t *flash);     /* avant hm_render ; NULL : première fois, projets de démo */
@@ -34,6 +36,14 @@ void hm_master(uint32_t value);         /* 0..1023 */
 void hm_save(void);
 void hm_midi(uint32_t usb_packet, uint64_t host_time);      /* un paquet USB-MIDI, et son heure d'arrivée (mach) */
 void hm_follow_clock(bool on);
+
+/* La sortie MIDI : chaque frappe entendue, sauf celles que du MIDI reçu a jouées, et l'horloge si on la demande. */
+typedef struct { uint64_t time; uint32_t packet; } hm_out_t;       /* time (mach) : quand cette frappe s'entendra */
+enum { HM_OUT_DRUMS, HM_OUT_TRACKS };   /* une note par piste sur le canal batterie, ACID sur le sien ; ou un canal par piste, en hauteur */
+void hm_out_mode(uint32_t mode);
+void hm_send_clock(bool on);
+uint32_t hm_out_read(hm_out_t *out, uint32_t max);     /* un seul lecteur */
+void hm_out_wait(uint32_t microseconds);                /* rend la main dès qu'un message est prêt */
 
 /* L'enregistrement : le fil audio remplit un anneau de 12 s, un autre fil le vide. */
 uint32_t hm_record(bool on);            /* armer (attend le premier son ou PLAY) ou arrêter ; rend le numéro de l'ordre */

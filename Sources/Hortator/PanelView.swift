@@ -31,6 +31,10 @@ final class PanelView: NSView {
     var outputMenu: (() -> NSMenu)?
     var input = "" { didSet { if input != oldValue { setNeedsDisplay(area(Panel.input)) } } }
     var inputMenu: (() -> NSMenu)?
+    var target = "" { didSet { if target != oldValue { setNeedsDisplay(area(Panel.send)) } } }
+    var targetMenu: (() -> NSMenu)?
+    private var sentUntil = 0.0, sentLamp = false
+    private var port: String? { didSet { if port != oldValue { setNeedsDisplay(area(captionBox)) } } }
     var onFlip: (() -> Void)?
     private var lampUntil = 0.0, lamp = false
     var showLegends = UserDefaults.standard.object(forKey: "reperes") as? Bool ?? true {
@@ -98,6 +102,8 @@ final class PanelView: NSView {
         let now = CACurrentMediaTime()
         if s.midi_seen != state.midi_seen { lampUntil = now + 0.08 }
         if lamp != (now < lampUntil) { lamp.toggle(); setNeedsDisplay(area(Panel.input)) }
+        if s.midi_sent != state.midi_sent { sentUntil = now + 0.08 }
+        if sentLamp != (now < sentUntil) { sentLamp.toggle(); setNeedsDisplay(area(Panel.send)) }
         state = s
         var l: Float = 0, r: Float = 0
         hm_take_peaks(&l, &r)
@@ -169,7 +175,7 @@ final class PanelView: NSView {
         window?.makeFirstResponder(self)
         guard e.modifierFlags.contains(.control) == false else { return rightMouseDown(with: e) }
         if Panel.flip.contains(point(e)) { onFlip?(); return }
-        for (box, menu) in [(Panel.output, outputMenu), (Panel.input, inputMenu)] where box.contains(point(e)) {
+        for (box, menu) in [(Panel.output, outputMenu), (Panel.input, inputMenu), (Panel.send, targetMenu)] where box.contains(point(e)) {
             menu?().popUp(positioning: nil, at: CGPoint(x: area(box).minX, y: area(box).maxY + 4), in: self)
             return
         }
@@ -214,8 +220,12 @@ final class PanelView: NSView {
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
-    override func mouseMoved(with e: NSEvent) { hover = Panel.hit(point(e)) }
-    override func mouseExited(with e: NSEvent) { hover = nil }
+    override func mouseMoved(with e: NSEvent) {
+        let p = point(e)
+        hover = Panel.hit(p)
+        port = Panel.input.contains(p) ? "MIDI reçu — \(input)" : Panel.send.contains(p) ? "MIDI envoyé — \(target == "Virtuel" ? "le port « Hortator », que les autres apps voient" : target) ; clic : choisir, régler les canaux et l'horloge" : Panel.output.contains(p) ? "Sortie son — \(output)" : nil
+    }
+    override func mouseExited(with e: NSEvent) { hover = nil; port = nil }
 
     override func keyDown(with e: NSEvent) {
         let code = Int(e.keyCode)
@@ -253,7 +263,8 @@ final class PanelView: NSView {
         if needsToDraw(area(Panel.vu)) { drawMeter() }
         if needsToDraw(area(captionBox)) { drawCaption() }
         if needsToDraw(area(Panel.output)) { drawPort(Panel.output, "SORTIE", output) }
-        if needsToDraw(area(Panel.input)) { drawPort(Panel.input, "MIDI", input, lamp: lamp) }
+        if needsToDraw(area(Panel.input)) { drawPort(Panel.input, "IN", input, lamp: lamp) }
+        if needsToDraw(area(Panel.send)) { drawPort(Panel.send, "OUT", target, lamp: sentLamp) }
         g.restoreGState()
     }
 
@@ -436,16 +447,24 @@ final class PanelView: NSView {
     private func drawPort(_ r: CGRect, _ title: String, _ text: String, lamp: Bool? = nil) {
         Ink.tray.setFill()
         NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
-        let tag = Ink.text(title, 10, Ink.orange, bold: true, kern: 1)
-        tag.draw(at: CGPoint(x: r.minX + 12, y: r.midY - tag.size().height / 2))
-        if let on = lamp {                              // le voyant ne s'allume qu'à un vrai message reçu
+        let tag = Ink.text(title, 10, Ink.orange, bold: true, kern: 1), left: CGFloat = lamp == nil ? 76 : 60
+        tag.draw(at: CGPoint(x: r.minX + (lamp == nil ? 12 : 30), y: r.midY - tag.size().height / 2))
+        if let on = lamp {                              // une prise DIN ; elle ne s'allume qu'à un vrai message
+            let c = CGPoint(x: r.minX + 16, y: r.midY)
             (on ? Ink.orange : Ink.edge).setFill()
-            NSBezierPath(ovalIn: CGRect(x: r.minX + 52, y: r.midY - 4, width: 8, height: 8)).fill()
+            NSBezierPath(ovalIn: CGRect(x: c.x - 9, y: c.y - 9, width: 18, height: 18)).fill()
+            Ink.slot.setFill()
+            NSBezierPath(ovalIn: CGRect(x: c.x - 7, y: c.y - 7, width: 14, height: 14)).fill()
+            (on ? Ink.orange : Ink.paper).setFill()
+            for i in 0..<5 {
+                let a = CGFloat(i) * .pi / 4
+                NSBezierPath(ovalIn: CGRect(x: c.x + cos(a) * 4.6 - 1.1, y: c.y - 1 + sin(a) * 4.6 - 1.1, width: 2.2, height: 2.2)).fill()
+            }
         }
         var name = text
-        while name.count > 1, Ink.text(name, 11.5, Ink.paper).size().width > r.width - 112 { name = String(name.dropLast(name.hasSuffix("…") ? 2 : 1)) + "…" }
+        while name.count > 1, Ink.text(name, 11.5, Ink.paper).size().width > r.width - left - 28 { name = String(name.dropLast(name.hasSuffix("…") ? 2 : 1)) + "…" }
         let t = Ink.text(name, 11.5, Ink.paper)
-        t.draw(at: CGPoint(x: r.minX + 76, y: r.midY - t.size().height / 2))
+        t.draw(at: CGPoint(x: r.minX + left, y: r.midY - t.size().height / 2))
         let p = NSBezierPath()
         p.move(to: CGPoint(x: r.maxX - 23, y: r.midY - 3)); p.line(to: CGPoint(x: r.maxX - 13, y: r.midY - 3)); p.line(to: CGPoint(x: r.maxX - 18, y: r.midY + 4)); p.close()
         Ink.orange.setFill(); p.fill()
@@ -458,7 +477,7 @@ final class PanelView: NSView {
     }
     private func drawCaption() {
         let y = captionBox.minY + 9
-        let said = hover.map(Panel.hint) ?? guestHint
+        let said = hover.map(Panel.hint) ?? port ?? guestHint
         let left = said ?? "Espace : lecture · clic droit : garder enfoncé · molette ou glisser : tourner"
         Ink.text(left, 11.5, Ink.c(0xE8E4DC, said == nil ? 0.5 : 0.95)).draw(at: CGPoint(x: 10, y: y))
         var (right, color) = Self.status(state)

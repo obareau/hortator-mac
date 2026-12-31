@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Entre l'app et le firmware. Le fil audio n'attend jamais : il essaie le verrou, et recommence au bloc suivant. */
 #include "CHortator.h"
+#include "out.h"
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -44,7 +46,7 @@ void eng_select(uint32_t k), eng_mute(uint32_t k), eng_solo(uint32_t k), eng_var
 
 /* ---- la file des gestes : plusieurs fils écrivent (sous verrou), le fil audio lit */
 enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN, EV_LOOP, EV_UNLOOP, EV_READ, EV_WRITE,
-       EV_STEP, EV_LENGTH, EV_DIVISION, EV_SELECT, EV_MUTE, EV_SOLO, EV_VAR };
+       EV_STEP, EV_LENGTH, EV_DIVISION, EV_SELECT, EV_MUTE, EV_SOLO, EV_VAR, EV_OUTMODE, EV_SYNC };
 typedef struct { uint32_t kind, id; int32_t value; uint64_t time; } event_t;
 #define EVENTS 1024u
 static event_t ev[EVENTS];
@@ -89,6 +91,51 @@ static uint32_t age_of(uint64_t t, uint32_t done)
 {
     double a = ((double)(int64_t)(block_time - t)) * samples_per_tick + done;
     return a <= 0 ? 0 : a > 22050 ? 22050 : (uint32_t)a;
+}
+
+/* ---- la sortie MIDI : un anneau, vidé par un fil de l'app */
+#define OUTS 1024u
+static hm_out_t outs[OUTS];
+static _Atomic uint32_t outs_w, outs_r, midi_sent;
+static semaphore_t outs_ready;
+/* l'heure où sort le premier échantillon du bloc. Celle de la carte son tremble un peu : on la suit doucement */
+static double out_time;
+static uint64_t out_pos;
+static void out_starts(uint64_t host)
+{
+    uint64_t pos = eng_position();
+    double h = (double)(host ? host : mach_absolute_time()), guess = out_time + (double)(pos - out_pos) / samples_per_tick, off = h - guess;
+    out_time = !out_time || off * samples_per_tick > 1323 || off * samples_per_tick < -1323 ? h : guess + off * 0.02;    /* 30 ms : on repart */
+    out_pos = pos;
+}
+static void send_out(void)
+{
+    static eng_out_t e[256];
+    uint32_t n = eng_out(e), i, w = atomic_load_explicit(&outs_w, memory_order_relaxed);
+    if (!n)
+        return;
+    for (i = 0; i < n && w - atomic_load_explicit(&outs_r, memory_order_acquire) < OUTS; i++, w++) {
+        outs[w % OUTS] = (hm_out_t){(uint64_t)(out_time + (double)(int64_t)(e[i].at - out_pos) / samples_per_tick), e[i].packet};
+        if ((e[i].packet & 15u) == 9u)
+            atomic_fetch_add_explicit(&midi_sent, 1u, memory_order_relaxed);
+    }
+    atomic_store_explicit(&outs_w, w, memory_order_release);
+    if (outs_ready)
+        semaphore_signal(outs_ready);
+}
+uint32_t hm_out_read(hm_out_t *o, uint32_t max)
+{
+    uint32_t r = atomic_load_explicit(&outs_r, memory_order_relaxed), n = atomic_load_explicit(&outs_w, memory_order_acquire) - r, i;
+    n = n < max ? n : max;
+    for (i = 0; i < n; i++)
+        o[i] = outs[(r + i) % OUTS];
+    atomic_store_explicit(&outs_r, r + n, memory_order_release);
+    return n;
+}
+void hm_out_wait(uint32_t us)
+{
+    if (outs_ready)
+        semaphore_timedwait(outs_ready, (mach_timespec_t){us / 1000000u, (int)(us % 1000000u) * 1000});
 }
 
 /* ---- l'enregistrement */
@@ -296,6 +343,8 @@ static void take_events(uint32_t done)
         case EV_MUTE: eng_mute(e.id); break;
         case EV_SOLO: eng_solo(e.id); break;
         case EV_VAR: eng_variation(e.id); break;
+        case EV_OUTMODE: eng_out_mode(e.id); break;
+        case EV_SYNC: eng_send_clock(e.value); break;
         case EV_CLOCK: eng_clock(e.value); break;
         }
     }
@@ -306,6 +355,8 @@ void hm_button(uint32_t b, bool down) { if (b < 14u) push(EV_BTN, b, down); }
 void hm_key(uint32_t k, bool down) { if (k < 27u) push(EV_KEY, k, down); }
 void hm_encoder(uint32_t e, int32_t steps) { if (e < 7u && steps) push(EV_ENC, e, steps); }
 void hm_master(uint32_t v) { push(EV_MASTER, 0, (int32_t)(v > 1023u ? 1023u : v)); }
+void hm_out_mode(uint32_t m) { push(EV_OUTMODE, m, 0); }
+void hm_send_clock(bool on) { push(EV_SYNC, 0, on); }
 void hm_follow_clock(bool on) { push(EV_CLOCK, 0, on); }
 void hm_midi(uint32_t pkt, uint64_t t)
 {
@@ -365,15 +416,19 @@ static void publish(void)       /* sous out_lock */
     }
     unsaved_in--;
     eng_pattern(&out_pattern);
-    out = (hm_state_t){sim_leds(), sim_key_leds(), unsaved, eng_loaded(), frame_no, sim_playing() != 0, eng_clock_source(), eng_bpm(), eng_track(), 0};
+    out = (hm_state_t){sim_leds(), sim_key_leds(), unsaved, eng_loaded(), frame_no, sim_playing() != 0, eng_clock_source(), eng_bpm(), eng_track(), 0, 0, eng_sends_clock() != 0};
 }
 
 void hm_boot(const uint8_t *flash)
 {
+    static eng_out_t none[256];
+    if (!outs_ready)
+        semaphore_create(mach_task_self(), &outs_ready, SYNC_POLICY_FIFO, 0);
     if (flash) {
         memcpy(sim_flash(), flash, HM_FLASH);
         sim_flash_clean();
     }
+    eng_out(none);              /* branche aussi l'horloge */
     sim_init(!flash);
     if (!flash)     /* l'installation des démos laisse un projet D vidé en mémoire vive : on rallume depuis la flash */
         sim_init(0);
@@ -389,12 +444,14 @@ void hm_render(float *left, float *right, uint32_t frames, uint64_t host_time)
 {
     uint32_t done = 0;
     block_starts(host_time);
+    out_starts(host_time);
     while (frames) {
         uint32_t n = frames < 128u ? frames : 128u, i;
         const float *a;
         take_events(done);
         done += n;
         fresh_frame |= sim_render(n) != 0;
+        send_out();
         a = sim_audio();
         rec_block(a, n);
         sample_step(n);
@@ -429,6 +486,7 @@ hm_state_t hm_state(void)
     os_unfair_lock_lock(&out_lock);
     hm_state_t s = out;
     os_unfair_lock_unlock(&out_lock);
+    s.midi_sent = atomic_load_explicit(&midi_sent, memory_order_relaxed);
     s.midi_seen = atomic_load_explicit(&midi_seen, memory_order_relaxed);
     return s;
 }

@@ -16,6 +16,7 @@ macOS 12.3 ou plus récent. Aucune dépendance, aucune page web : AppKit, Core A
 | Clic droit | garder un bouton enfoncé, pour les combinaisons ; un clic le relâche |
 | Espace, Entrée, Échap | PLAY, REC, HOME |
 | ⌘S | enregistrer le projet en cours (à l'arrêt, comme sur la machine) |
+| IN et OUT, sur la façade | choisir ce qui joue la machine en MIDI, et ce qu'elle joue |
 | SORTIE, sur la façade ou dans le menu | choisir la carte son ; le choix est gardé, et le son sort sur ses voies 1 et 2 |
 | ⌘L | les pas en grand, et retour |
 | ⌘K | montrer ou cacher les repères du clavier |
@@ -85,16 +86,32 @@ Les jeux sont communs aux quatre projets. Sur la machine : modèle SAMPL, SET su
 
 ## MIDI
 
-Le bandeau **MIDI** de la façade (ou le menu MIDI) choisit l'entrée : toutes, une seule, ou aucune. Son voyant s'allume à chaque message reçu.
-Les autres apps peuvent aussi envoyer au port virtuel « Hortator », toujours ouvert.
+Deux prises sur la façade, **IN** et **OUT** (ou le menu MIDI). Chacune s'allume à chaque message. Un port virtuel « Hortator » est toujours ouvert dans les deux sens, pour les autres apps.
+
+### Recevoir
+
+**IN** choisit l'entrée : toutes, une seule, ou aucune.
 
 - **Notes** : canal 10 par défaut, une note par piste (NOTE de chaque piste, à partir de 36 pour la grosse caisse). GLO > SYSTEM > ROUT change la règle : `SEL` joue la piste choisie en hauteur, `TRACK` donne un canal par piste, de 1 à 8.
 - **Horloge** : « Suivre l'horloge MIDI » dans le même menu, ou GLO > CLK sur `USB`. Ce réglage appartient au projet. Si plusieurs appareils envoient une horloge, le premier garde la main.
 - **MIDI LEARN** : tenir GLO et toucher sol 4 (la touche `:` en AZERTY), relâcher, tourner un réglage de la machine, puis bouger la commande du contrôleur. OCT+ termine.
 
+### Envoyer
+
+**OUT** choisit l'appareil à piloter ; sans choix, seul le port virtuel « Hortator » envoie (dans Logic : une piste MIDI externe, entrée « Hortator »).
+Part tout ce qu'on entend : pas, touches, Grids, roulés. Une piste coupée se tait aussi en MIDI. Les notes jouées par du MIDI reçu ne repartent pas, pour ne pas boucler.
+
+- **Batterie** : une note par piste (son réglage NOTE) sur le canal 10 ; une piste ACID joue ses vraies notes sur le canal de son numéro.
+- **Un canal par piste** : pistes 1 à 8 sur les canaux 1 à 8, do 4 pour un pas sans note, la hauteur du pas sinon.
+- **Durées** : celles d'ACID sont les vraies, glissés et tenus compris (un glissé enchaîne les deux notes sans trou). Ailleurs, un demi-pas, ou le temps que la touche est tenue.
+- **Envoyer aussi l'horloge** : Start, 24 tops par temps, Stop. C'est GLO > SYNC sur la machine ; ce réglage appartient au projet.
+
+Chaque message porte l'heure où la frappe sort de la carte son. Pour jouer seulement les synthés, baisser le LEVEL des pistes ou MASTER.
+Envoyer vers un bus IAC l'enlève de « Toutes les entrées », sinon chaque frappe reviendrait.
+
 ## Pas encore là
 
-Sortie MIDI, prises piste par piste, Bluetooth et audio USB de la vraie machine.
+Prises piste par piste, Bluetooth et audio USB de la vraie machine.
 
 ## Construire
 
@@ -102,7 +119,7 @@ Sortie MIDI, prises piste par piste, Bluetooth et audio USB de la vraie machine.
 bash build_app.sh --install
 ```
 
-Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près ; `--selftest-pas` édite les pas à la souris (simulée) et les relit dans la machine.
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-midi-sortie` compare les notes envoyées au son, à l'échantillon près, puis mesure leur arrivée ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près ; `--selftest-pas` édite les pas à la souris (simulée) et les relit dans la machine.
 Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
 
 - `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.

@@ -491,6 +491,159 @@ enum SelfTest {
         return fails
     }
 
+    /// La sortie MIDI : d'abord sans CoreMIDI, à l'échantillon, contre le son ; puis pour de vrai, vers une fausse machine.
+    static func midiOut() -> Int32 {
+        setenv("HORTATOR_MUTE", "1", 1)
+        setvbuf(stdout, nil, _IOLBF, 0)
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        var tb = mach_timebase_info(); mach_timebase_info(&tb)
+        let tick = 1e9 / 44_100 * Double(tb.denom) / Double(tb.numer), zero = mach_absolute_time()
+        struct Msg { var at: Int, st: Int, d1: Int, d2: Int; var ch: Int { st & 15 }; var on: Bool { st >> 4 == 9 }; var off: Bool { st >> 4 == 8 } }
+        var clock = 0
+        /// fait tourner la machine ; rend le son, et les messages avec leur place dans ce son
+        func roll(_ seconds: Double) -> ([Float], [Msg]) {
+            var l = [Float](repeating: 0, count: 256), r = l, all: [Float] = [], out: [Msg] = [], got = [hm_out_t](repeating: hm_out_t(), count: 256)
+            let start = clock
+            for _ in 0..<Int(seconds * 44_100 / 256) {
+                hm_render(&l, &r, 256, zero + UInt64(Double(clock) * tick)); clock += 256
+                all += zip(l, r).map { max(abs($0), abs($1)) }
+                let n = Int(hm_out_read(&got, 256))
+                for e in got.prefix(n) {
+                    out.append(Msg(at: Int((Double(Int64(bitPattern: e.time &- zero)) / tick).rounded()) - start, st: Int(e.packet >> 8 & 255), d1: Int(e.packet >> 16 & 127), d2: Int(e.packet >> 24 & 127)))
+                }
+            }
+            return (all, out)
+        }
+        func press(_ b: Int) { hm_button(UInt32(b), true); _ = roll(0.06); hm_button(UInt32(b), false) }
+        hm_boot(nil); _ = roll(0.5)
+        var p = hm_pattern_t()
+        func lanes() -> [Lane] { _ = roll(0.1); hm_pattern(&p); return withUnsafeBytes(of: &p.track) { b in (0..<8).map { Lane(b.load(fromByteOffset: $0 * MemoryLayout<hm_track_t>.stride, as: hm_track_t.self)) } } }
+        func put(_ k: Int, _ i: Int, _ f: (inout hm_step_t) -> Void) { var s = hm_step_t(); f(&s); hm_step(&p, UInt32(k), UInt32(i), s) }
+        func empty() { let l = lanes(); for k in 0..<8 { for i in 0..<l[k].length { put(k, i) { _ in } } } }
+
+        check("à l'arrêt, rien ne part", roll(1).1.isEmpty)
+        let want = lanes().map { $0.steps.prefix(16).filter { $0.on }.count }
+        hm_button(UInt32(HB_PLAY), true)
+        var (_, m) = roll(1.98)                          // une mesure à 120, moins un cheveu
+        hm_button(UInt32(HB_PLAY), false)
+        let ons = Dictionary(grouping: m.filter { $0.on }) { $0.d1 }.mapValues { $0.count }.sorted { $0.key < $1.key }
+        print("      (frappes par note : \(ons.map { "\($0.key):\($0.value)" }.joined(separator: " ")), pas allumés : \(want))")
+        check("chaque piste envoie autant de notes que de pas", m.allSatisfy { $0.ch == 9 } && m.filter { $0.on }.count == want.reduce(0, +))
+        press(HB_PLAY)
+        m += roll(1).1
+        check("toutes les notes sont refermées", Dictionary(grouping: m.filter { $0.on || $0.off }) { $0.d1 }.values.allSatisfy { $0.filter { $0.on }.count == $0.filter { $0.off }.count })
+
+        // à l'heure du son : une seule piste, on compare au premier échantillon entendu
+        empty(); put(0, 0) { $0.on = true; $0.acc = true }; put(0, 6) { $0.on = true }; put(0, 11) { $0.on = true; $0.micro = 30 }
+        _ = roll(1)
+        hm_button(UInt32(HB_PLAY), true); let (sound, one) = roll(1.9); hm_button(UInt32(HB_PLAY), false)
+        press(HB_PLAY); _ = roll(1)
+        let hits = one.filter { $0.on }
+        let gaps = hits.filter { $0.at + 2000 < sound.count }.map { h -> Int in
+            let from = max(0, h.at - 20)
+            return (sound[from..<h.at + 2000].firstIndex { $0 > 0.0005 } ?? 99_999) - h.at
+        }
+        print("      (écart au premier échantillon audible : \(gaps))")
+        check("trois frappes, la première accentuée", hits.count == 3 && hits[0].d2 == 127 && hits[1].d2 == 96)
+        check("la première part avec le son", !gaps.isEmpty && (0...8).contains(gaps[0]))
+        let step = 44_100.0 * 60 / 120 / 4
+        check("les pas tombent juste, décalage compris", hits.count == 3 && abs(Double(hits[1].at - hits[0].at) - 6 * step) <= 32 && abs(Double(hits[2].at - hits[0].at) - 11.3 * step) <= 32)
+
+        // couper, puis le MIDI reçu qui ne repart pas
+        hm_mute(0); _ = roll(0.2); press(HB_PLAY)
+        check("piste coupée : rien ne part", roll(2).1.filter { $0.on }.isEmpty)
+        press(HB_PLAY); hm_mute(0); _ = roll(0.5)
+        hm_midi(0x09 | 0x99 << 8 | 36 << 16 | 100 << 24, zero + UInt64(Double(clock) * tick))
+        let (heard, echo) = roll(0.5)
+        check("une note reçue sonne, et n'est pas renvoyée", heard.max()! > 0.01 && echo.isEmpty)
+
+        // une touche tenue tient la note
+        press(HB_HOME); _ = roll(0.5)
+        hm_key(0, true); let down = roll(0.8).1; hm_key(0, false); let up = roll(0.2).1
+        check("une touche tenue tient sa note", down.filter { $0.on }.count == 1 && down.filter { $0.off }.isEmpty && up.filter { $0.off }.count == 1)
+        press(HB_HOME); _ = roll(0.5)
+
+        // ACID : durée vraie, glissé, tenu
+        eng_test_track(7, 1, 0); empty()
+        put(7, 0) { $0.on = true; $0.nt = -24; $0.slide = true }; put(7, 1) { $0.on = true; $0.nt = -12 }; put(7, 4) { $0.on = true; $0.nt = -20 }; put(7, 5) { $0.tie = true }; put(7, 6) { $0.tie = true }
+        _ = roll(1); hm_button(UInt32(HB_PLAY), true); m = roll(1.9).1; hm_button(UInt32(HB_PLAY), false); press(HB_PLAY); _ = roll(1)
+        let a = m.filter { $0.on || $0.off }
+        print("      (ACID : " + a.map { "\($0.on ? "+" : "-")\($0.d1)@\(String(format: "%.2f", Double($0.at - a[0].at) / step))" }.joined(separator: " ") + ")")
+        check("ACID sort sur son canal, le 8", !a.isEmpty && a.allSatisfy { $0.ch == 7 })
+        check("un glissé enchaîne sans trou", a.count == 6 && a[0].d1 == 36 && a[1].on && a[1].d1 == 48 && a[2].off && a[2].d1 == 36 && a[3].off && a[3].d1 == 48)
+        check("un pas tenu dure trois pas", a.count == 6 && a[4].d1 == 40 && a[5].off && abs(Double(a[5].at - a[4].at) / step - 3) < 0.1)
+
+        // un canal par piste, en hauteur
+        hm_out_mode(UInt32(HM_OUT_TRACKS)); empty(); put(2, 0) { $0.on = true; $0.nt = 5; $0.rat = 2 }; _ = roll(1)
+        hm_button(UInt32(HB_PLAY), true); m = roll(1.9).1.filter { $0.on }; hm_button(UInt32(HB_PLAY), false); press(HB_PLAY); _ = roll(1)
+        check("un canal par piste : piste 3, trois frappes en fa", m.count == 3 && m.allSatisfy { $0.ch == 2 && $0.d1 == 65 })
+        check("roulé réparti dans le pas", m.count == 3 && abs(Double(m[2].at - m[0].at) - step * 2 / 3) <= 40)
+        hm_out_mode(UInt32(HM_OUT_DRUMS))
+
+        // l'horloge
+        hm_send_clock(true); _ = roll(0.3)
+        check("l'horloge est demandée à la machine (GLO SYNC)", hm_state().sends_clock)
+        hm_button(UInt32(HB_PLAY), true); m = roll(4).1; hm_button(UInt32(HB_PLAY), false); press(HB_PLAY); let end = roll(0.5).1
+        let rt = m.filter { $0.st >= 0xF8 }, beats = rt.filter { $0.st == 0xF8 }.map { $0.at }
+        check("Start d'abord, avant la première note", m.first?.st == 0xFA && m.filter { $0.st == 0xFA }.count == 1)
+        let d = zip(beats.dropFirst(), beats).map { $0 - $1 }
+        print("      (\(beats.count) tops en 4 s, écarts \(d.min() ?? 0) à \(d.max() ?? 0) échantillons, attendu 918,75)")
+        check("24 tops par temps, réguliers", (190...192).contains(beats.count) && d.allSatisfy { (917...920).contains($0) })
+        print("      (premier top à \(beats.first ?? -1), première note à \(m.first { $0.on }?.at ?? -1))")
+        check("le premier top est sur la première note, à moins d'une milliseconde", abs((beats.first ?? 9999) - (m.first { $0.on }?.at ?? 0)) <= 32)
+        check("Stop à l'arrêt, puis plus rien", end.filter { $0.st == 0xFC }.count <= 1 && roll(1).1.isEmpty)
+        hm_send_clock(false); _ = roll(0.3)
+        check("horloge coupée", !hm_state().sends_clock)
+
+        // pour de vrai : une fausse machine, un faux Logic qui écoute le port virtuel
+        let keep = UserDefaults.standard.dictionaryRepresentation().filter { $0.key.hasPrefix("midi.") }
+        defer { for k in ["midi.nom", "midi.id", "midi.aucune", "midi.vers.nom", "midi.vers.id", "midi.vers.aucune", "midi.vers.canaux"] { UserDefaults.standard.set(keep[k], forKey: k) } }
+        final class Ear { let lock = NSLock(); var got: [(word: UInt32, time: UInt64, came: UInt64)] = []
+            func hear(_ l: UnsafePointer<MIDIEventList>) { let now = mach_absolute_time(); lock.lock(); for p in l.unsafeSequence() { let n = Int(p.pointee.wordCount), t = p.pointee.timeStamp; withUnsafeBytes(of: p.pointee.words) { for w in $0.bindMemory(to: UInt32.self).prefix(n) { got.append((w, t, now)) } } }; lock.unlock() }
+            func take() -> [(word: UInt32, time: UInt64, came: UInt64)] { lock.lock(); defer { got = []; lock.unlock() }; return got } }
+        let synth = Ear(), logic = Ear()
+        var client = MIDIClientRef(), dest = MIDIEndpointRef(), port = MIDIPortRef(), id: Int32 = 0
+        MIDIClientCreateWithBlock("Essai" as CFString, &client, nil); defer { MIDIClientDispose(client) }
+        MIDIDestinationCreateWithProtocol(client, "Essai synthé" as CFString, ._1_0, &dest) { l, _ in synth.hear(l) }
+        MIDIObjectGetIntegerProperty(dest, kMIDIPropertyUniqueID, &id)
+        MIDIInputPortCreateWithProtocol(client, "Écoute" as CFString, ._1_0, &port) { l, _ in logic.hear(l) }
+        func wait(_ s: Double) { RunLoop.main.run(until: Date(timeIntervalSinceNow: s)) }
+        let audio = Audio(), midi = MIDI()
+        midi.choice = .none; midi.mode = 0; midi.target = .none
+        audio.start(); midi.start(); wait(0.5)
+        for i in 0..<MIDIGetNumberOfSources() {
+            let e = MIDIGetSource(i); var n: Unmanaged<CFString>?, u: Int32 = 0
+            MIDIObjectGetStringProperty(e, kMIDIPropertyDisplayName, &n); MIDIObjectGetIntegerProperty(e, kMIDIPropertyUniqueID, &u)
+            if n?.takeRetainedValue() as String? == "Hortator", u == 0x484F5255 { MIDIPortConnectSource(port, e, nil) }
+        }
+        check("la fausse machine est dans la liste, pas nos propres ports", MIDI.destinations().contains { $0.id == id } && !(MIDI.destinations() + MIDI.sources()).contains { $0.name == "Hortator" })
+        midi.target = .one(id, "Essai synthé"); wait(0.2)
+        _ = synth.take(); _ = logic.take()
+        hm_pattern(&p); for i in 0..<16 { put(0, i) { $0.on = true } }
+        wait(0.3); hm_button(UInt32(HB_PLAY), true); wait(0.1); hm_button(UInt32(HB_PLAY), false); wait(6)
+        print("      (lecture : \(hm_state().playing), notes parties : \(hm_state().midi_sent))")
+        let far = synth.take(), near = logic.take(), ms = 1e6 * Double(tb.denom) / Double(tb.numer)
+        func report(_ what: String, _ g: [(word: UInt32, time: UInt64, came: UInt64)]) {
+            let on = g.filter { $0.word >> 20 == 0x209 && $0.word >> 8 & 127 == 36 }.dropFirst(8)
+            let late = on.map { Double(Int64(bitPattern: $0.came &- $0.time)) / ms }.sorted(), gap = zip(on.dropFirst(), on).map { Double($0.time - $1.time) / ms }
+            print(String(format: "      (%@ : %d notes ; arrivée après l'heure : médiane %.2f ms, pire %.2f ms ; écart entre pas %.2f à %.2f ms)", what, on.count, late.isEmpty ? 0 : late[late.count / 2], late.last ?? 0, gap.min() ?? 0, gap.max() ?? 0))
+            check("\(what) : tout arrive, à l'heure", on.count > 30 && late[late.count / 2] < 2 && late.first! > -1 && gap.allSatisfy { abs($0 - 125) < 1.5 })
+        }
+        report("vers l'appareil", far); report("par le port virtuel", near)
+        // quitter au milieu d'une note tenue : elle ne reste pas ouverte
+        hm_button(UInt32(HB_PLAY), true); wait(0.1); hm_button(UInt32(HB_PLAY), false); wait(1)
+        hm_button(UInt32(HB_HOME), true); wait(0.1); hm_button(UInt32(HB_HOME), false); wait(0.3); hm_key(0, true); wait(0.3)
+        let held = far + synth.take()
+        let before = held.reduce(0) { $0 + ($1.word >> 20 == 0x209 ? 1 : $1.word >> 20 == 0x208 ? -1 : 0) }
+        audio.stop(); midi.stop(); wait(0.2)
+        let rest = synth.take().reduce(before) { $0 + ($1.word >> 20 == 0x209 ? 1 : $1.word >> 20 == 0x208 ? -1 : 0) }
+        print("      (ouvertes avant : \(before), après : \(rest) ; dernières : \(held.suffix(4).map { String($0.word, radix: 16) }))")
+        check("quitter referme la note en cours", before == 1 && rest == 0)
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails
+    }
+
     /// Un glisser venu d'ailleurs (source nil) ou de l'app, sans souris.
     private final class Drag: NSObject, NSDraggingInfo {
         let draggingPasteboard = NSPasteboard(name: NSPasteboard.Name("hortator-essai-\(UUID().uuidString)")), draggingSource: Any?, draggingLocation: NSPoint
@@ -852,7 +1005,7 @@ enum SelfTest {
         let desk = Desk(frame: CGRect(origin: .zero, size: Desk.design)), v = desk.machine
         let w = NSWindow(contentRect: desk.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         w.contentView = desk
-        v.output = "Haut-parleurs du Mac"; v.input = "Toutes les entrées"
+        v.output = "Haut-parleurs du Mac"; v.input = "Toutes"; v.target = "Virtuel"
         _ = play(0.5); tap(HB_PLAY); _ = play(2.3)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))   // les ondes des prises se lisent à part
         if CommandLine.arguments.contains("--projets") {

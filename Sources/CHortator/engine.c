@@ -1,8 +1,27 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Le firmware Hortator d'origine, d'un seul tenant (comme son simulateur web), et ce que l'app doit y lire. */
 #include "version.h"
+/* Le firmware n'envoie en MIDI que les touches et l'horloge ; ses pas, jamais. Ces macros doublent l'appel où une voix
+ * démarre (ou glisse), sans toucher à ses sources : elles ne prennent que sur un appel, pas sur le champ du même nom.
+ * Et l'appel sans argument de keyboard_block / midi_block, pas leur définition (void), dit d'où vient une frappe. */
+struct track;
+static struct track *eng_hit(struct track *t, const void *voice, int glide);
+static void eng_keys_begin(void), eng_keys_end(void), eng_midi_begin(void), eng_midi_end(void);
+#define trigger(t, v) trigger(eng_hit((t), (v), 0), (v))
+#define glide(t, v) glide(eng_hit((t), (v), 1), (v))
+#define keyboard_block(x) KB_##x
+#define KB_void keyboard_block_(void)
+#define KB_ (eng_keys_begin(), keyboard_block_(), eng_keys_end())
+#define midi_block(x) MB_##x
+#define MB_void midi_block_(void)
+#define MB_ (eng_midi_begin(), midi_block_(), eng_midi_end())
 #include "upstream/tests/sim_core.c"
+#undef trigger
+#undef glide
+#undef keyboard_block
+#undef midi_block
 #include "include/CHortator.h"
+#include "out.h"
 
 /* bits 0..3 : projets A..D modifiés et pas enregistrés ; bit 4 : motif joué hors de tout projet */
 uint32_t eng_unsaved(void)
@@ -40,6 +59,117 @@ void eng_midi(uint32_t pkt, uint32_t age)
 void eng_clock(int on) { song.g[G_CLOCK] = on ? 1 : 0; ui.force = 1; }
 uint32_t eng_clock_source(void) { return (uint32_t)song.g[G_CLOCK]; }
 uint32_t eng_bpm(void) { return (uint32_t)song.g[G_BPM]; }
+
+/* ---- la sortie MIDI. Une piste a au plus une note ouverte. L'heure est celle de l'échantillon où la frappe s'entend. */
+static struct { uint8_t on, ch, note, key; uint32_t left; } mn[NTRK];     /* key : la touche qui la tient + 1 ; left : sinon, sa durée */
+static eng_out_t mo_list[256];
+static uint32_t mo_n, mo_mode, mo_phase, mo_new;       /* mo_phase : 1 touches, 2 MIDI reçu ; mo_new : pistes frappées par les touches */
+
+static void mn_put(uint64_t at, uint32_t pkt)
+{
+    uint32_t i;
+    if (mo_n == sizeof mo_list / sizeof *mo_list)
+        return;
+    /* dans l'ordre du temps ; à égalité l'horloge passe devant (Start avant la première note) */
+    for (i = mo_n; i && (mo_list[i - 1u].at > at || (mo_list[i - 1u].at == at && (pkt & 15u) == 15u && (mo_list[i - 1u].packet & 15u) != 15u)); i--)
+        mo_list[i] = mo_list[i - 1u];
+    mo_list[i] = (eng_out_t){at, pkt};
+    mo_n++;
+}
+static uint64_t mn_now(void) { return sim_samples + (felucca_dbg.in_audio ? mout.blk : 0u); }
+static void mn_off(uint32_t k)
+{
+    if (mn[k].on)
+        mn_put(mn_now(), 0x08u | (0x80u | mn[k].ch) << 8 | (uint32_t)mn[k].note << 16);
+    mn[k].on = 0;
+}
+static struct track *eng_hit(struct track *t, const void *voice, int glide)
+{
+    uint32_t k = (uint32_t)(t - trk), old = 0, vel = ((const dvoice_t *)voice)->vel;
+    int gated;
+    if (t < trk || t >= trk + NTRK || !felucca_dbg.in_audio)       /* l'aperçu à l'écran, l'essai d'un preset */
+        return t;
+    if (mo_phase == 2u || trk_silent(t)) {                         /* le MIDI reçu ne repart pas : pas de boucle */
+        mn_off(k);
+        return t;
+    }
+    gated = trk_model(t)->gate != 0;
+    if (glide && mn[k].on)
+        old = 0x08u | (0x80u | mn[k].ch) << 8 | (uint32_t)mn[k].note << 16;
+    else
+        mn_off(k);
+    mn[k].ch = (uint8_t)(mo_mode || gated ? k : drum_ch());
+    mn[k].note = (uint8_t)(mo_mode || gated ? clamp(60 + t->nt, 0, 127) : t->p[P_NOTE] & 127);
+    mn[k].on = 1;
+    mn[k].key = 0;
+    mn[k].left = div_period((uint32_t)t->p[P_SDIV], 0) / 2u;       /* un demi-pas ; la frappe suivante coupe avant */
+    mn_put(mn_now(), 0x09u | (0x90u | mn[k].ch) << 8 | (uint32_t)mn[k].note << 16 | (vel ? vel & 127u : 1u) << 24);
+    if (old && ((old >> 16) & 127u) != mn[k].note)                 /* glissé : la nouvelle d'abord, puis la fin de l'ancienne */
+        mn_put(mn_now(), old);
+    if (mo_phase == 1u)
+        mo_new |= 1u << k;
+    return t;
+}
+/* au début de chaque bloc : les notes finies au bloc d'avant */
+static void eng_keys_begin(void)
+{
+    uint32_t k;
+    for (k = 0; k < NTRK; k++) {
+        const dvoice_t *v = &trk[k].v[0];
+        if (!mn[k].on)
+            continue;
+        if (trk_model(&trk[k])->gate) {                            /* ACID : sa vraie durée, liaisons comprises */
+            if (!v->active || !(v->x[2] & 1))
+                mn_off(k);
+        } else if (mn[k].key) {
+            if (!((fm1_in.notes >> (mn[k].key - 1u)) & 1u))
+                mn_off(k);
+        } else if (mn[k].left <= CTL)
+            mn_off(k);
+        else
+            mn[k].left -= CTL;
+    }
+    mo_phase = 1;
+    mo_new = 0;
+}
+static void eng_keys_end(void)
+{
+    uint32_t k;
+    for (k = 0; k < NTRK; k++)
+        if ((mo_new >> k) & 1u)
+            mn[k].key = (uint8_t)(song.seq_mode == 3u ? (kz.trk == k ? kz.key : 0u) : KEY_TRK_KEY[k] + 1u);
+    mo_phase = 0;
+}
+static void eng_midi_begin(void) { mo_phase = 2; }
+static void eng_midi_end(void) { mo_phase = 0; }
+/* après chaque demi-tampon : l'horloge que le firmware a programmée (GLO SYNC), ramenée à l'échantillon */
+static void eng_half(void)
+{
+    while (mout.r != mout.w) {
+        uint32_t i = mout.r++ % MOUT_Q;
+        uint64_t off = (((uint64_t)(mout.due[i] - mout.t0) << 16) + MOUT_TPS_Q16 / 2u) / MOUT_TPS_Q16;
+        if (song.g[G_SYNC])
+            mn_put(sim_samples - HALF_FRAMES + (off > HALF_FRAMES ? off - HALF_FRAMES : 0u), 0x0Fu | (uint32_t)mout.st[i] << 8);
+    }
+}
+uint32_t eng_out(eng_out_t *o)
+{
+    uint32_t n = mo_n;
+    sim_half_hook = eng_half;
+    memcpy(o, mo_list, n * sizeof *o);
+    mo_n = 0;
+    return n;
+}
+uint64_t eng_position(void) { return sim_samples - (HALF_FRAMES - sim_pos); }     /* le prochain échantillon qui sortira */
+void eng_out_mode(uint32_t m)
+{
+    uint32_t k;
+    for (k = 0; k < NTRK; k++)
+        mn_off(k);
+    mo_mode = m;
+}
+void eng_send_clock(int on) { song.g[G_SYNC] = on ? 1 : 0; ui.force = 1; }
+uint32_t eng_sends_clock(void) { return (uint32_t)song.g[G_SYNC] & 1u; }
 
 /* ---- les jeux de samples USR1..3, ce que fait editor_sample.c sur la machine (absent du simulateur) */
 /* les voix du jeu s'arrêtent au bloc suivant : ses zones n'ont plus de son. L'écriture vient après. */

@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         view.onTick = { [weak self] in self?.housekeeping() }
         view.outputMenu = { [weak self] in let m = NSMenu(); self?.fillOutputs(m); return m }
         view.inputMenu = { [weak self] in let m = NSMenu(); self?.fillInputs(m); return m }
+        view.targetMenu = { [weak self] in let m = NSMenu(); self?.fillTargets(m); return m }
         let room = NSScreen.main?.visibleFrame.size ?? Desk.design
         let k = min(1, (room.width - 40) / Desk.design.width, (room.height - 60) / Desk.design.height)
         window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: Desk.design.width * k, height: Desk.design.height * k),
@@ -40,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         midi.start()
         view.output = audio.label
         view.input = midi.label
+        view.target = midi.targetLabel
         if let u = waiting.first { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.openProject(u) } }
     }
     /// Un double-clic dans le Finder ; au lancement, la machine n'est pas encore allumée.
@@ -58,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         desk.steps.problem = view.problem
         view.output = audio.label
         view.input = midi.label
+        view.target = midi.targetLabel
     }
 
     func windowDidResignKey(_ n: Notification) { view.releaseAll() }
@@ -109,10 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             a.addButton(withTitle: "Rester")
             a.addButton(withTitle: "Quitter quand même")
             if a.runModal() == .alertFirstButtonReturn { return .terminateCancel }
-            audio.stop()
+            audio.stop(); midi.stop()
             return .terminateNow
         }
-        audio.stop()
+        audio.stop(); midi.stop()
         return .terminateNow
     }
 
@@ -138,7 +141,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: la sortie son
 
-    func menuNeedsUpdate(_ m: NSMenu) { if m.title == "MIDI" { fillInputs(m) } else { fillOutputs(m) } }
+    func menuNeedsUpdate(_ m: NSMenu) { if m.title == "MIDI" {
+            m.removeAllItems()
+            for (title, fill) in [("Recevoir de", fillInputs), ("Envoyer vers", fillTargets)] {
+                let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""), s = NSMenu(title: title)
+                fill(s); i.submenu = s; m.addItem(i)
+            }
+        } else { fillOutputs(m) } }
     private func fillOutputs(_ m: NSMenu) {
         m.removeAllItems()
         func add(_ title: String, _ uid: String?) {
@@ -180,6 +189,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         info.isEnabled = false
         m.addItem(info)
     }
+    private func fillTargets(_ m: NSMenu) {
+        m.removeAllItems()
+        func add(_ title: String, _ a: Selector, _ on: Bool, _ what: Any? = nil) {
+            let i = NSMenuItem(title: title, action: a, keyEquivalent: "")
+            i.target = self; i.representedObject = what; i.state = on ? .on : .off
+            m.addItem(i)
+        }
+        add("Le port « Hortator » seulement", #selector(chooseTarget), midi.target == .none, MIDI.Choice.none)
+        m.addItem(.separator())
+        let all = MIDI.destinations()
+        var chosen: Int32?
+        if case .one(let id, _) = midi.target { chosen = id }
+        for d in all { add(d.name, #selector(chooseTarget), d.id == chosen, MIDI.Choice.one(d.id, d.name)) }
+        if case .one(let id, let n) = midi.target, !all.contains(where: { $0.id == id }) { add(n + " (débranchée)", #selector(chooseTarget), true, midi.target) }
+        m.addItem(.separator())
+        add("Batterie : une note par piste, canal 10 ; ACID sur son canal", #selector(chooseMode), midi.mode == 0, 0)
+        add("Un canal par piste, 1 à 8, en hauteur", #selector(chooseMode), midi.mode == 1, 1)
+        m.addItem(.separator())
+        add("Envoyer aussi l'horloge", #selector(toggleSend), hm_state().sends_clock)
+        let info = NSMenuItem(title: "Les autres apps reçoivent du port « Hortator », toujours ouvert", action: nil, keyEquivalent: "")
+        info.isEnabled = false
+        m.addItem(info)
+    }
+    @objc func chooseTarget(_ i: NSMenuItem) { if let c = i.representedObject as? MIDI.Choice { midi.target = c; view.target = midi.targetLabel } }
+    @objc func chooseMode(_ i: NSMenuItem) { if let m = i.representedObject as? Int { midi.mode = m } }
+    @objc func toggleSend() { hm_send_clock(!hm_state().sends_clock) }
     @objc func chooseInput(_ i: NSMenuItem) { if let c = i.representedObject as? MIDI.Choice { midi.choice = c; view.input = midi.label } }
     @objc func toggleClock() { hm_follow_clock(hm_state().clock != 1) }
 
