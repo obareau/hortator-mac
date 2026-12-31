@@ -36,9 +36,15 @@ int eng_project_write(uint32_t s, const uint8_t *rec, const uint8_t *lk, const u
 int eng_project_info(const uint8_t *rec, const uint8_t *lk, const uint8_t *var, const uint32_t n[3], hm_info_t *o);
 int eng_project_same(const uint8_t *a, const uint8_t *b);
 void eng_slots(hm_slot_t o[4]);
+void eng_pattern(hm_pattern_t *o);
+void eng_step(uint32_t k, uint32_t i, hm_step_t s, uint32_t var, int32_t loaded);
+void eng_length(uint32_t k, uint32_t n, uint32_t var, int32_t loaded);
+void eng_division(uint32_t k, uint32_t d, uint32_t var, int32_t loaded);
+void eng_select(uint32_t k), eng_mute(uint32_t k), eng_solo(uint32_t k), eng_variation(uint32_t v);
 
 /* ---- la file des gestes : plusieurs fils écrivent (sous verrou), le fil audio lit */
-enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN, EV_LOOP, EV_UNLOOP, EV_READ, EV_WRITE };
+enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN, EV_LOOP, EV_UNLOOP, EV_READ, EV_WRITE,
+       EV_STEP, EV_LENGTH, EV_DIVISION, EV_SELECT, EV_MUTE, EV_SOLO, EV_VAR };
 typedef struct { uint32_t kind, id; int32_t value; uint64_t time; } event_t;
 #define EVENTS 1024u
 static event_t ev[EVENTS];
@@ -247,6 +253,11 @@ static void sample_step(uint32_t n)
         atomic_store_explicit(&smp_result, eng_sample_write(smp_k, smp_image, smp_n) ? 1 : -1, memory_order_release);
 }
 
+/* le motif visé voyage avec chaque écriture : bits 16..18 la variation, 19..21 l'emplacement + 1 */
+static int32_t ctx(const hm_pattern_t *p) { return (int32_t)((p->variation & 7u) << 16 | (uint32_t)((p->loaded + 1) & 7) << 19); }
+static uint32_t ctx_var(int32_t v) { return ((uint32_t)v >> 16) & 7u; }
+static int32_t ctx_slot(int32_t v) { return (int32_t)(((uint32_t)v >> 19) & 7u) - 1; }
+
 static void take_events(uint32_t done)
 {
     uint32_t r = atomic_load_explicit(&ev_r, memory_order_relaxed), w = atomic_load_explicit(&ev_w, memory_order_acquire);
@@ -275,6 +286,16 @@ static void take_events(uint32_t done)
         case EV_UNLOOP: atomic_store_explicit(&loop_result, eng_loop_undo() ? 1 : -1, memory_order_release); break;
         case EV_READ: atomic_store_explicit(&prj_result, eng_project_read(e.id, (uint8_t *)prj_rec, (uint8_t *)prj_lk, (uint8_t *)prj_var, prj_n), memory_order_release); break;
         case EV_WRITE: atomic_store_explicit(&prj_result, eng_project_write(e.id, (uint8_t *)prj_rec, (uint8_t *)prj_lk, (uint8_t *)prj_var, prj_n, e.value), memory_order_release); break;
+        case EV_STEP:
+            eng_step(e.id & 7u, (e.id >> 3) & 63u, (hm_step_t){(e.id >> 9) & 1u, (e.id >> 10) & 1u, (e.id >> 11) & 1u, (e.id >> 12) & 1u, false,
+                     (uint8_t)((e.id >> 13) & 3u), (uint8_t)((e.id >> 15) & 63u), (int8_t)(e.value & 255), (int8_t)((e.value >> 8) & 255)}, ctx_var(e.value), ctx_slot(e.value));
+            break;
+        case EV_LENGTH: eng_length(e.id, (uint32_t)e.value & 255u, ctx_var(e.value), ctx_slot(e.value)); break;
+        case EV_DIVISION: eng_division(e.id, (uint32_t)e.value & 255u, ctx_var(e.value), ctx_slot(e.value)); break;
+        case EV_SELECT: eng_select(e.id); break;
+        case EV_MUTE: eng_mute(e.id); break;
+        case EV_SOLO: eng_solo(e.id); break;
+        case EV_VAR: eng_variation(e.id); break;
         case EV_CLOCK: eng_clock(e.value); break;
         }
     }
@@ -292,6 +313,18 @@ void hm_midi(uint32_t pkt, uint64_t t)
         atomic_fetch_add_explicit(&midi_seen, 1u, memory_order_relaxed);
     push_at(EV_MIDI, pkt, 0, t);
 }
+void hm_step(const hm_pattern_t *seen, uint32_t k, uint32_t i, hm_step_t s)
+{
+    if (k < 8u && i < 64u)
+        push(EV_STEP, k | i << 3 | (uint32_t)s.on << 9 | (uint32_t)s.acc << 10 | (uint32_t)s.slide << 11 | (uint32_t)s.tie << 12 | (s.rat & 3u) << 13 | (s.cond & 63u) << 15,
+             (int32_t)((uint8_t)s.nt | (uint32_t)(uint8_t)s.micro << 8) | ctx(seen));
+}
+void hm_length(const hm_pattern_t *seen, uint32_t k, uint32_t n) { if (k < 8u && n && n <= 64u) push(EV_LENGTH, k, (int32_t)n | ctx(seen)); }
+void hm_division(const hm_pattern_t *seen, uint32_t k, uint32_t d) { if (k < 8u && d < 10u) push(EV_DIVISION, k, (int32_t)d | ctx(seen)); }
+void hm_select(uint32_t k) { if (k < 8u) push(EV_SELECT, k, 0); }
+void hm_mute(uint32_t k) { if (k < 8u) push(EV_MUTE, k, 0); }
+void hm_solo(uint32_t k) { if (k < 8u) push(EV_SOLO, k, 0); }
+void hm_variation(uint32_t v) { if (v < 8u) push(EV_VAR, v, 0); }
 void hm_save(void) { push(EV_SAVE, 0, 0); }
 
 /* ---- ce que l'app lit : des copies, refaites après chaque image du firmware */
@@ -303,6 +336,7 @@ static uint8_t out_flash[HM_FLASH];
 static bool out_flash_new;
 static hm_state_t out;
 static hm_slot_t out_slots[4];
+static hm_pattern_t out_pattern;
 static float peak_l, peak_r, now_l, now_r;
 static bool fresh_frame;
 static uint32_t frame_no, unsaved_in, unsaved;
@@ -330,6 +364,7 @@ static void publish(void)       /* sous out_lock */
         unsaved_in = 16;
     }
     unsaved_in--;
+    eng_pattern(&out_pattern);
     out = (hm_state_t){sim_leds(), sim_key_leds(), unsaved, eng_loaded(), frame_no, sim_playing() != 0, eng_clock_source(), eng_bpm(), eng_track(), 0};
 }
 
@@ -401,6 +436,12 @@ void hm_slots(hm_slot_t slots[4])
 {
     os_unfair_lock_lock(&out_lock);
     memcpy(slots, out_slots, sizeof out_slots);
+    os_unfair_lock_unlock(&out_lock);
+}
+void hm_pattern(hm_pattern_t *p)
+{
+    os_unfair_lock_lock(&out_lock);
+    *p = out_pattern;
     os_unfair_lock_unlock(&out_lock);
 }
 void hm_screen(uint16_t *rgb565)

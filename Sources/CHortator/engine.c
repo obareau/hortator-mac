@@ -360,6 +360,85 @@ void eng_slots(hm_slot_t o[4])
     }
 }
 
+/* ---- les pas des huit pistes, lus et écrits comme le font l'écran STEP et l'éditeur web */
+void eng_pattern(hm_pattern_t *o)
+{
+    uint32_t k, i;
+    for (k = 0; k < NTRK; k++) {
+        const track_t *t = &trk[k];
+        hm_track_t *q = &o->track[k];
+        uint32_t m = (uint32_t)t->p[P_MODEL] % NMODELS;
+        strncpy(q->model, DMODELS[m].name, 7);
+        q->model[7] = 0;
+        q->kind = DMODELS[m].gate ? HM_ACID : m != DM_SMPL ? HM_PLAIN : t->p[P_SPLAY] == 1 ? HM_CHOP : HM_SMPL;
+        q->grids = (uint8_t)view_src(t);
+        q->length = (uint8_t)view_len(t);
+        q->division = (uint8_t)t->p[P_SDIV];
+        q->position = (uint8_t)(view_idx(t) % NSTEP);
+        q->new_note = new_step_nt(t);
+        q->muted = t->p[P_MUTE] != 0;
+        q->solo = (song.solo >> k) & 1u;
+        q->mute_waiting = (song.mute_q >> k) & 1u;
+        for (i = 0; i < NSTEP; i++) {
+            step_t s = {0};
+            if (!q->grids || i < q->length)
+                s = view_step(t, i);
+            q->step[i] = (hm_step_t){s.on, s.acc, s.slide, s.tie, false, s.rat, s.cond, s.nt, s.micro};
+        }
+    }
+    for (i = 0; i < mo.b.count && i < LK_MAX; i++)
+        if (lk_is_lock(&mo.b, i) && (uint32_t)(mo.b.key[i] >> 13) < NTRK)
+            o->track[mo.b.key[i] >> 13].step[(mo.b.key[i] >> 7) & 63u].locked = true;
+    memcpy(o->name, chain.name, sizeof o->name < sizeof chain.name ? sizeof o->name : sizeof chain.name);
+    o->name[12] = 0;
+    o->loaded = proj_loaded();
+    o->variation = var_cur;
+    o->variations = (uint8_t)(o->loaded >= 0 ? slot_var_mask((uint32_t)o->loaded) : 1u);
+    o->queued = cue.q_slot ? 0u : cue.q_var;
+    o->song = chain_busy() != 0;
+    o->playing = song.playing != 0;
+}
+/* ce que l'app croyait modifier est-il encore là ? */
+static int pat_ok(uint32_t k, uint32_t var, int32_t loaded)
+{
+    return k < NTRK && !song_lock() && !ui_locked() && var == var_cur && loaded == proj_loaded();
+}
+void eng_step(uint32_t k, uint32_t i, hm_step_t s, uint32_t var, int32_t loaded)
+{
+    step_t x = {0};
+    if (!pat_ok(k, var, loaded) || view_src(&trk[k]) || i >= (uint32_t)trk[k].p[P_SLEN])
+        return;
+    x.on = s.on;
+    x.acc = s.acc;
+    x.slide = s.slide;
+    x.tie = s.tie;
+    x.rat = s.rat & 3u;
+    x.cond = (uint8_t)(s.cond < COND_MAX ? s.cond : COND_MAX);
+    x.nt = (int8_t)clamp(s.nt, NT_MIN, NT_MAX);
+    x.micro = (int8_t)clamp(s.micro, -MICRO_MAX, MICRO_MAX);
+    trk[k].step[i] = x;
+    ui.force = 1;
+}
+void eng_length(uint32_t k, uint32_t n, uint32_t var, int32_t loaded)
+{
+    if (!pat_ok(k, var, loaded) || view_src(&trk[k]))
+        return;
+    trk[k].p[P_SLEN] = (int16_t)clamp((int32_t)n, 1, NSTEP);
+    bank_fix();
+    ui.force = 1;
+}
+void eng_division(uint32_t k, uint32_t d, uint32_t var, int32_t loaded)
+{
+    if (!pat_ok(k, var, loaded))
+        return;
+    trk[k].p[P_SDIV] = (int16_t)clamp((int32_t)d, 0, TP[P_SDIV].max);
+    ui.force = 1;
+}
+void eng_select(uint32_t k) { track_select(k); }
+void eng_mute(uint32_t k) { track_mute_toggle(k); ui.force = 1; }
+void eng_solo(uint32_t k) { track_solo_toggle(k); ui.force = 1; }
+void eng_variation(uint32_t v) { if (!ui_locked()) cue_var(v); ui.force = 1; }
+
 /* un nom, deux verrous de pas, une variation 2 différente, encore à l'antenne */
 void eng_test_fill(void)
 {
@@ -373,3 +452,12 @@ void eng_test_fill(void)
 }
 void eng_test_mute(uint32_t k) { trk[k & 7u].p[P_MUTE] ^= 1; }
 void eng_test_bpm(uint32_t b) { song.g[G_BPM] = (int16_t)b; }
+void eng_test_track(uint32_t k, uint32_t acid, uint32_t grids)
+{
+    uint32_t m = 0;
+    while (acid && !DMODELS[m].gate)
+        m++;
+    if (acid)
+        drum_set_model(&trk[k & 7u], m);
+    trk[k & 7u].p[P_SRC] = (int16_t)grids;
+}

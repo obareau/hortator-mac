@@ -17,12 +17,27 @@ macOS 12.3 ou plus récent. Aucune dépendance, aucune page web : AppKit, Core A
 | Espace, Entrée, Échap | PLAY, REC, HOME |
 | ⌘S | enregistrer le projet en cours (à l'arrêt, comme sur la machine) |
 | SORTIE, sur la façade ou dans le menu | choisir la carte son ; le choix est gardé, et le son sort sur ses voies 1 et 2 |
+| ⌘L | les pas en grand, et retour |
 | ⌘K | montrer ou cacher les repères du clavier |
 
 Survoler une commande affiche ce qu'elle fait. Le [manuel d'origine](https://github.com/deadactive/hortator#readme) vaut pour tout le reste.
 
 Au premier lancement, quatre projets de démonstration occupent les emplacements A à D.
 Tout est gardé dans `~/Library/Application Support/Hortator/memoire.bin`, l'image de la mémoire flash de la machine.
+
+## Les pas en grand
+
+![Les pas](docs/pas.png)
+
+La languette **LES PAS EN GRAND** (ou ⌘L) retourne la machine : au dos, les huit pistes et leurs pas, modifiables pendant la lecture. Le clavier joue toujours la machine.
+
+- **Clic** : allumer ou éteindre un pas. **Glisser** : peindre toute une ligne. **Clic droit** ou majuscule-clic : accent. **⌘Z** annule, un geste à la fois.
+- Les touches du haut choisissent ce que la souris règle : **NOTE**, **CHANCE** (probabilité, 1-SHOT, 1/2 à 8/8, FILL) et **ROULÉ** (1 à 4 frappes) se tirent en hauteur, **DÉCALÉ** de côté ; **LIÉ** fait glisser ou tenir les notes d'une piste ACID. Clic droit : valeur d'origine.
+- Lire une touche : hauteur orange, la chance ; bandeau crème, l'accent ; fentes, les frappes ; trait crème en bas, le décalage ; point crème, des réglages verrouillés sur ce pas.
+- La **poignée crème** au bout d'une piste règle sa longueur, de 1 à 64 pas ; à côté du nom, M coupe, S isole, et la durée du pas se choisit. Clic droit sur le nom : copier, coller, vider (sans les verrous de réglage).
+- En bas : PLAY, les huit variations, et la page de pas affichée, ou les 64 d'un coup.
+
+Une piste qui suit Grids se montre sans se modifier ; pendant une SONG, rien ne se modifie, comme sur la machine.
 
 ## Garder ses projets
 
@@ -87,7 +102,7 @@ Sortie MIDI, prises piste par piste, Bluetooth et audio USB de la vraie machine.
 bash build_app.sh --install
 ```
 
-Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près.
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près ; `--selftest-pas` édite les pas à la souris (simulée) et les relit dans la machine.
 Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
 
 - `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.

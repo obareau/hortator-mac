@@ -9,6 +9,7 @@ if CommandLine.arguments.contains("--selftest-prises") { exit(SelfTest.takes()) 
 if CommandLine.arguments.contains("--selftest-samples") { exit(SelfTest.samples()) }
 if CommandLine.arguments.contains("--selftest-decoupe") { exit(SelfTest.chops()) }
 if CommandLine.arguments.contains("--selftest-projets") { exit(SelfTest.projects()) }
+if CommandLine.arguments.contains("--selftest-pas") { exit(SelfTest.steps()) }
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count { exit(SelfTest.snapshot(CommandLine.arguments[i + 1])) }
 if let i = CommandLine.arguments.firstIndex(of: "--selftest-projets-neuve"), i + 1 < CommandLine.arguments.count { exit(SelfTest.projects(on: CommandLine.arguments[i + 1])) }
 if let i = CommandLine.arguments.firstIndex(of: "--rendu"), i + 2 < CommandLine.arguments.count { exit(SelfTest.render(CommandLine.arguments[i + 1], CommandLine.arguments[i + 2])) }

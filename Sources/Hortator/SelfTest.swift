@@ -674,6 +674,178 @@ enum SelfTest {
         return fails == 0 ? 0 : 1
     }
 
+    /// La vue large : des gestes de souris sur la fenêtre, relus dans la machine.
+    static func steps() -> Int32 {
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        hm_boot(nil); _ = play(0.5)
+        let desk = Desk(frame: CGRect(origin: .zero, size: Desk.design)), v = desk.steps, bank = desk.shelf.samples.bank
+        let w = NSWindow(contentRect: desk.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = desk
+        func machine() -> [Lane] {                      // relu à la source, sans passer par la vue
+            _ = play(0.15)
+            var p = hm_pattern_t(); hm_pattern(&p)
+            return withUnsafeBytes(of: &p.track) { b in (0..<8).map { Lane(b.load(fromByteOffset: $0 * MemoryLayout<hm_track_t>.stride, as: hm_track_t.self)) } }
+        }
+        func settle() { _ = play(0.15); v.refresh() }
+        func event(_ t: NSEvent.EventType, _ p: CGPoint, _ f: NSEvent.ModifierFlags = []) -> NSEvent {
+            let q = v.convert(CGPoint(x: p.x + PanelView.margin, y: p.y + PanelView.margin), to: nil)
+            return NSEvent.mouseEvent(with: t, location: q, modifierFlags: f, timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        func mid(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+        func click(_ p: CGPoint, to q: CGPoint? = nil, _ f: NSEvent.ModifierFlags = []) {
+            v.mouseDown(with: event(.leftMouseDown, p, f))
+            if let q { v.mouseDragged(with: event(.leftMouseDragged, CGPoint(x: (p.x + q.x) / 2, y: (p.y + q.y) / 2))); v.mouseDragged(with: event(.leftMouseDragged, q)) }
+            v.mouseUp(with: event(.leftMouseUp, q ?? p))
+            settle()
+        }
+        func pad(_ k: Int, _ i: Int) -> CGPoint { mid(v.box(k, i)!) }
+        func mode(_ m: StepsView.Layer) { click(mid(v.layerBox(m))) }
+        func undo() { bank.undo(); settle() }
+        func same(_ a: [Lane], _ b: [Lane]) -> Bool { zip(a, b).allSatisfy { $0.steps == $1.steps && $0.length == $1.length && $0.division == $1.division } }
+
+        desk.machine.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: desk.machine.convert(CGPoint(x: Panel.flip.midX + PanelView.margin, y: Panel.flip.midY + PanelView.margin), to: nil),
+                                                        modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        check("la languette retourne la machine", desk.wide && desk.machine.isHidden && !v.isHidden && w.firstResponder === v)
+        settle()
+        let start = machine()
+        check("la vue montre les pas de la machine", same(start, v.lanes))
+
+        // allumer, éteindre, peindre, accentuer
+        let off = (0..<16).first { !start[1].steps[$0].on }!
+        click(pad(1, off))
+        var m = machine()
+        check("un clic allume le pas, et choisit la piste", m[1].steps[off].on && !m[1].steps[off].acc && hm_state().track == 1)
+        check("rien d'autre n'a bougé", (0..<8).allSatisfy { k in (0..<64).allSatisfy { (k == 1 && $0 == off) || m[k].steps[$0] == start[k].steps[$0] } })
+        check("le projet est à enregistrer", { _ = play(1); return hm_state().unsaved & 1 == 1 }())
+        click(pad(1, off))
+        check("un second l'éteint", same(machine(), start))
+        undo(); undo()
+        check("⌘Z deux fois : comme au début", same(machine(), start) && !bank.canUndo)
+        click(pad(5, 0), to: CGPoint(x: pad(5, 15).x, y: pad(5, 0).y + 90))
+        m = machine()
+        let fill = !start[5].steps[0].on
+        check("glisser peint toute la piste, et elle seule", (0..<16).allSatisfy { m[5].steps[$0].on == fill } && m[6].steps == start[6].steps)
+        undo()
+        check("un seul ⌘Z rend tout le trait", same(machine(), start))
+        click(pad(1, off), .shift)
+        check("majuscule-clic : pas accentué", { let s = machine()[1].steps[off]; return s.on && s.acc }())
+        undo()
+        mode(.accent)
+        let hit = (0..<16).first { start[0].steps[$0].on }!
+        click(pad(0, hit))
+        check("couche ACCENT : l'accent bascule, le pas reste", { let s = machine()[0].steps[hit]; return s.on && s.acc != start[0].steps[hit].acc }())
+        undo()
+
+        // les valeurs
+        func drag(_ m: StepsView.Layer, _ dx: CGFloat, _ dy: CGFloat) -> hm_step_t {
+            mode(m)
+            let p = pad(0, hit)
+            click(p, to: CGPoint(x: p.x + dx, y: p.y + dy))
+            return machine()[0].steps[hit]
+        }
+        check("NOTE : 20 vers le haut, +5", drag(.note, 0, -20).nt == start[0].steps[hit].nt + 5)
+        check("CHANCE : 50 vers le bas, 50 %", drag(.chance, 0, 50).cond == 11 && Chance.text(11) == "50%")
+        check("ROULÉ : 3 frappes", drag(.roll, 0, -32).rat == 2)
+        check("DÉCALÉ : un quart de pas plus tard", drag(.shift, 912 / 16 / 4, 0).micro == 25)
+        v.rightMouseDown(with: event(.rightMouseDown, pad(0, hit))); settle()
+        check("clic droit : remis sur la grille", machine()[0].steps[hit].micro == 0)
+        for _ in 0..<5 { undo() }
+        check("cinq ⌘Z : comme au début", same(machine(), start) && !bank.canUndo)
+        check("les codes de chance font l'aller-retour", (0...58).allSatisfy { Chance.position(Chance.code($0)) == $0 } && Chance.text(22) == "1/2" && Chance.text(24) == "1/3" && Chance.text(56) == "8/8" && Chance.text(57) == "FILL")
+
+        // la longueur, la durée du pas, copier et coller
+        mode(.step)
+        let grip = mid(v.handle(3)!)
+        click(grip, to: CGPoint(x: v.box(3, 11)!.maxX, y: grip.y))
+        check("la poignée raccourcit la piste à 12", machine()[3].length == 12)
+        click(pad(3, 13))
+        check("au-delà de la longueur, rien ne s'écrit", machine()[3].steps == start[3].steps)
+        undo()
+        click(mid(v.pageBox(4)))
+        let far = mid(v.handle(2)!)
+        click(far, to: CGPoint(x: v.box(2, 47)!.maxX, y: far.y))
+        click(pad(2, 40))
+        check("vue des 64 : 48 pas, et le 41e s'allume", { let l = machine()[2]; return l.length == 48 && l.steps[40].on }())
+        let i2 = NSMenuItem(), i4 = NSMenuItem(); i2.tag = 2; i4.tag = 4
+        v.copyLane(i2); v.pasteLane(i4); settle()
+        check("coller : pas et longueur", { let m = machine(); return m[4].length == 48 && m[4].steps == m[2].steps }())
+        v.clearLane(i4); settle()
+        check("vider", machine()[4].steps.allSatisfy { !$0.on })
+        undo(); undo(); undo(); undo()
+        check("quatre ⌘Z : comme au début", same(machine(), start) && !bank.canUndo)
+        v.setDivision(6, 1); settle()
+        check("un pas de 1/8", machine()[6].division == 1)
+        undo()
+        check("puis de nouveau comme avant", same(machine(), start))
+        click(mid(v.pageBox(0)))
+
+        // ce qui ne doit pas s'écrire
+        eng_test_track(7, 1, 0); eng_test_track(6, 0, 1); settle()
+        let grids = machine()[6]
+        click(pad(6, 1))
+        check("une piste qui suit Grids se montre et ne s'édite pas", grids.grids == 1 && grids.steps.contains { $0.on } && machine()[6].steps == grids.steps && !bank.canUndo)
+        eng_test_track(6, 0, 0); settle()
+        mode(.tie)
+        let a0 = machine()[7].steps[1]
+        click(pad(7, 1)); let s1 = machine()[7].steps[1]
+        click(pad(7, 1)); let s2 = machine()[7].steps[1]
+        click(pad(7, 1)); let s3 = machine()[7].steps[1]
+        check("LIÉ sur ACID : glissé, tenu, séparé", s1.on && s1.slide && !s1.tie && s2.tie && !s2.slide && s3.on && !s3.tie && !s3.slide)
+        undo(); undo(); undo()
+        check("et ⌘Z rend le pas", machine()[7].steps[1] == a0)
+        mode(.step)
+
+        // les variations : une écriture en route ne tombe pas dans le mauvais motif
+        var old = hm_pattern_t(); hm_pattern(&old)
+        click(mid(v.variationBox(1)))
+        var now = hm_pattern_t(); hm_pattern(&now)
+        check("à l'arrêt, la variation 2 vient tout de suite", now.variation == 1)
+        let two = machine()
+        var s = two[0].steps[1]; s.on.toggle()
+        hm_step(&old, 0, 1, s)
+        check("un geste visant la variation 1 est ignoré", machine()[0].steps == two[0].steps)
+        click(pad(0, 1))
+        check("dans la variation 2, le clic écrit", machine()[0].steps[1].on != two[0].steps[1].on)
+        click(mid(v.variationBox(0)))
+        let one = machine()
+        check("la variation 1 n'a pas changé", one[0].steps == start[0].steps)
+        bank.undo(); settle()
+        check("⌘Z attend qu'on revienne à la variation 2", bank.canUndo && same(machine(), one))
+        click(mid(v.variationBox(1))); undo()
+        check("de retour, il annule", machine()[0].steps == two[0].steps && !bank.canUndo)
+        click(mid(v.variationBox(0)))
+
+        // en lecture : le pas s'entend, au bon endroit
+        for k in 0..<8 { let i = NSMenuItem(); i.tag = k; v.clearLane(i) }
+        settle()
+        check("tout vidé : silence en lecture", { _ = play(3); tap(HB_PLAY); return play(2.5) < 0.002 && hm_state().playing }())
+        click(pad(0, 4))
+        check("un pas ajouté pendant la lecture s'entend", play(2.5) > 0.02)
+        v.refresh()
+        let p1 = v.lanes[0].position; _ = play(0.3); v.refresh()
+        check("le pas joué avance", v.lanes[0].position != p1)
+        click(mid(v.muteBox(0))); _ = play(0.5)
+        check("M coupe la piste", machine()[0].muted && { _ = play(1); return play(2.5) < 0.002 }())
+        click(mid(v.muteBox(0)))
+        click(mid(v.soloBox(3)))
+        check("S isole une autre piste", machine()[3].solo && { _ = play(1); return play(2.5) < 0.002 }())
+        click(mid(v.soloBox(3)))
+        tap(HB_PLAY)
+
+        // gardé par la machine
+        let kept = machine()
+        _ = play(1); hm_save(); _ = play(4)
+        var flash = [UInt8](repeating: 0, count: Int(HM_FLASH))
+        check("enregistré", hm_state().unsaved & 1 == 0 && hm_take_flash(&flash))
+        hm_boot(flash); _ = play(0.5)
+        check("rallumée, elle a les mêmes pas", same(machine(), kept))
+        click(mid(Panel.flip))
+        check("la languette ramène la machine", !desk.wide && !desk.machine.isHidden && v.isHidden)
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails == 0 ? 0 : 1
+    }
+
     static func snapshot(_ path: String) -> Int32 {
         hm_boot(nil)
         if ProcessInfo.processInfo.environment["HORTATOR_DEMO"] != nil { _ = samples(keep: true) }
@@ -690,8 +862,13 @@ enum SelfTest {
         }
         if CommandLine.arguments.contains("--samples") { desk.shelf.drawer = .samples }
         if let i = CommandLine.arguments.firstIndex(of: "--boucle"), let s = try? Source(URL(fileURLWithPath: CommandLine.arguments[i + 1]), trim: false) { desk.shelf.samples.open(s) {} }
+        if CommandLine.arguments.contains("--pas") {
+            for k in [4, 7] { eng_test_track(UInt32(k), k == 7 ? 1 : 0, 0) }
+            desk.wide = true
+        }
         _ = play(0.5)
-        v.tick()
+        if let i = CommandLine.arguments.firstIndex(of: "--couche"), let c = Int(CommandLine.arguments[i + 1]) { desk.steps.demo(c) ; _ = play(0.3) }
+        v.tick(); if desk.wide { desk.steps.refresh() }
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(desk.bounds.width) * 2, pixelsHigh: Int(desk.bounds.height) * 2, bitsPerSample: 8,
                                          samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return 1 }
         rep.size = desk.bounds.size

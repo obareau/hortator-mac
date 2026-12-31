@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         lastFlush = now
         memory.flush()
         view.problem = memory.problem ?? shelf.recorder.state.problem ?? audio.problem
+        desk.steps.problem = view.problem
         view.output = audio.label
         view.input = midi.label
     }
@@ -212,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         try? FileManager.default.createDirectory(at: Recorder.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(Recorder.folder)
     }
+    @objc func flip() { desk.wide.toggle() }
     @objc func toggleLegends() { view.showLegends.toggle() }
     @objc func revealMemory() { memory.flush(); NSWorkspace.shared.activateFileViewerSelecting([memory.file]) }
     @objc func manual() { NSWorkspace.shared.open(URL(string: "https://github.com/deadactive/hortator#readme")!) }
@@ -221,6 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
     func validateMenuItem(_ i: NSMenuItem) -> Bool {
         if i.action == #selector(toggleLegends) { i.state = view.showLegends ? .on : .off }
+        if i.action == #selector(flip) { i.title = desk.wide ? "Revenir à la machine" : "Les pas en grand" }
         if i.action == #selector(record) { i.title = shelf.recorder.state.phase == .idle ? "Enregistrer une prise" : "Arrêter la prise" }
         if i.action == #selector(undo) { return shelf.samples.bank.canUndo && !shelf.projects.busy }
         if i.action == #selector(chooseProject) || i.action == #selector(keepProject) { return !shelf.projects.busy && !shelf.samples.bank.busy }
@@ -251,7 +254,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                             item("Enregistrer une prise", #selector(record), "r"),
                             item("Ouvrir le dossier des prises", #selector(revealTakes)), .separator(),
                             item("Ajouter des samples…", #selector(addSamples), "o"),
-                            item("Annuler le dernier changement (samples, projet ouvert)", #selector(undo), "z"), .separator(),
+                            item("Annuler le dernier changement (pas, samples, projet ouvert)", #selector(undo), "z"), .separator(),
+                            item("Les pas en grand", #selector(flip), "l"),
                             item("Repères du clavier", #selector(toggleLegends), "k"),
                             item("Montrer le fichier mémoire", #selector(revealMemory))])
         sub("MIDI", []).delegate = target

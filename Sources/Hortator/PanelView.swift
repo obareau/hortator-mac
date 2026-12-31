@@ -31,6 +31,7 @@ final class PanelView: NSView {
     var outputMenu: (() -> NSMenu)?
     var input = "" { didSet { if input != oldValue { setNeedsDisplay(area(Panel.input)) } } }
     var inputMenu: (() -> NSMenu)?
+    var onFlip: (() -> Void)?
     private var lampUntil = 0.0, lamp = false
     var showLegends = UserDefaults.standard.object(forKey: "reperes") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showLegends, forKey: "reperes"); needsDisplay = true }
@@ -167,6 +168,7 @@ final class PanelView: NSView {
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
         guard e.modifierFlags.contains(.control) == false else { return rightMouseDown(with: e) }
+        if Panel.flip.contains(point(e)) { onFlip?(); return }
         for (box, menu) in [(Panel.output, outputMenu), (Panel.input, inputMenu)] where box.contains(point(e)) {
             menu?().popUp(positioning: nil, at: CGPoint(x: area(box).minX, y: area(box).maxY + 4), in: self)
             return
@@ -239,7 +241,7 @@ final class PanelView: NSView {
         g.scaleBy(x: scale, y: scale)
         let px = scale * (window?.backingScaleFactor ?? 2)
         if face == nil || faceScale != px { face = drawFace(px); faceScale = px }
-        if let f = face { image(f, CGRect(origin: .zero, size: Panel.size), g, smooth: true) }
+        if let f = face { Self.image(f, CGRect(origin: .zero, size: Panel.size), g, smooth: true) }
         for (c, r) in Panel.boxes where needsToDraw(area(r.insetBy(dx: -8, dy: -8))) {
             switch c {
             case .button(let b): drawButton(b, r)
@@ -247,7 +249,7 @@ final class PanelView: NSView {
             default: drawKnob(c, r, g)
             }
         }
-        if needsToDraw(area(Panel.lcd)), let s = screen { image(s, Panel.lcd, g, smooth: false) }
+        if needsToDraw(area(Panel.lcd)), let s = screen { Self.image(s, Panel.lcd, g, smooth: false) }
         if needsToDraw(area(Panel.vu)) { drawMeter() }
         if needsToDraw(area(captionBox)) { drawCaption() }
         if needsToDraw(area(Panel.output)) { drawPort(Panel.output, "SORTIE", output) }
@@ -255,7 +257,38 @@ final class PanelView: NSView {
         g.restoreGState()
     }
 
-    private func image(_ i: CGImage, _ r: CGRect, _ g: CGContext, smooth: Bool) {
+    /// Le corps : crème, ombré en trame Bayer vers le bas et les bords. Le dos de la machine a le même.
+    static func drawBody(_ g: CGContext) {
+        let body = CGRect(origin: .zero, size: Panel.size).insetBy(dx: 1, dy: 1)
+        g.saveGState()
+        NSBezierPath(roundedRect: body, xRadius: 34, yRadius: 34).addClip()
+        Ink.paper.setFill(); body.fill()
+        if let d = dither() { image(d, body, g, smooth: false) }
+        g.restoreGState()
+        Ink.c(0xFFFDF8, 0.8).setStroke()
+        let rim = NSBezierPath(roundedRect: body.insetBy(dx: 2, dy: 2), xRadius: 32, yRadius: 32)
+        rim.lineWidth = 2; rim.stroke()
+    }
+    static func tray(_ r: CGRect, _ radius: CGFloat) {
+        Ink.c(0xFFFDF8, 0.9).setFill()
+        NSBezierPath(roundedRect: r.offsetBy(dx: 0, dy: 2), xRadius: radius, yRadius: radius).fill()
+        Ink.tray.setFill()
+        NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
+    }
+    /// La languette qui retourne la machine.
+    static func drawFlip(_ text: String) {
+        let r = Panel.flip
+        Ink.tray.setFill()
+        NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
+        Ink.center(Ink.text(text, 11.5, Ink.orange, bold: true, kern: 1), CGPoint(x: r.midX, y: r.midY))
+        for (x, d) in [(r.minX + 18, -1.0), (r.maxX - 18, 1.0)] {
+            let p = NSBezierPath()
+            p.move(to: CGPoint(x: x - 4 * d, y: r.midY - 5)); p.line(to: CGPoint(x: x + 4 * d, y: r.midY)); p.line(to: CGPoint(x: x - 4 * d, y: r.midY + 5)); p.close()
+            Ink.paper.setFill(); p.fill()
+        }
+    }
+
+    static func image(_ i: CGImage, _ r: CGRect, _ g: CGContext, smooth: Bool) {
         g.saveGState()
         g.interpolationQuality = smooth ? .high : .none
         g.translateBy(x: r.minX, y: r.maxY)
@@ -274,23 +307,8 @@ final class PanelView: NSView {
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = NSGraphicsContext(cgContext: g, flipped: true)
 
-        // le corps : crème, ombré en trame Bayer vers le bas et les bords
-        let body = CGRect(origin: .zero, size: Panel.size).insetBy(dx: 1, dy: 1)
-        g.saveGState()
-        NSBezierPath(roundedRect: body, xRadius: 34, yRadius: 34).addClip()
-        Ink.paper.setFill(); body.fill()
-        if let d = dither() { image(d, body, g, smooth: false) }
-        g.restoreGState()
-        Ink.c(0xFFFDF8, 0.8).setStroke()
-        let rim = NSBezierPath(roundedRect: body.insetBy(dx: 2, dy: 2), xRadius: 32, yRadius: 32)
-        rim.lineWidth = 2; rim.stroke()
-
-        func tray(_ r: CGRect, _ radius: CGFloat) {
-            Ink.c(0xFFFDF8, 0.9).setFill()
-            NSBezierPath(roundedRect: r.offsetBy(dx: 0, dy: 2), xRadius: radius, yRadius: radius).fill()
-            Ink.tray.setFill()
-            NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
-        }
+        PanelView.drawBody(g)
+        let tray = PanelView.tray
         tray(Panel.bezel, 20); tray(Panel.buttonTray, 14); tray(Panel.octTray, 14); tray(Panel.keyTray, 22)
         tray(Panel.vu.insetBy(dx: -12, dy: -5), 8)
 
@@ -310,6 +328,7 @@ final class PanelView: NSView {
                 Ink.c(0x0A0A0A, 0.55).setStroke(); p.stroke()
             }
         }
+        Self.drawFlip("LES PAS EN GRAND")
         Ink.text("HORTATOR", 27, Ink.black, bold: true, kern: 5).draw(at: CGPoint(x: 834, y: 343))
         Ink.orange.setFill(); CGRect(x: 1078, y: 353, width: 88, height: 6).fill(); CGRect(x: 1078, y: 364, width: 44, height: 6).fill()
         // les seize pas gravés sous les touches
@@ -321,7 +340,7 @@ final class PanelView: NSView {
     }
 
     /// Une trame Bayer d'ombre, un point pour deux.
-    private func dither() -> CGImage? {
+    private static func dither() -> CGImage? {
         let bayer: [Double] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
         let w = Int(Panel.size.width / 2), h = Int(Panel.size.height / 2)
         var d = [UInt8](repeating: 0, count: w * h * 4)
@@ -340,7 +359,7 @@ final class PanelView: NSView {
                        decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
-    private func cap(_ r: CGRect, _ radius: CGFloat, down: Bool, fill: NSColor) -> CGRect {
+    static func cap(_ r: CGRect, _ radius: CGFloat, down: Bool, fill: NSColor) -> CGRect {
         let top = down ? r.offsetBy(dx: 0, dy: 3) : r
         Ink.slot.setFill()
         NSBezierPath(roundedRect: r.offsetBy(dx: 0, dy: 4), xRadius: radius, yRadius: radius).fill()
@@ -362,7 +381,7 @@ final class PanelView: NSView {
 
     private func drawButton(_ b: Int, _ r: CGRect) {
         let lit = state.leds >> UInt32(b) & 1 == 1, c = Control.button(b)
-        let top = cap(r, 9, down: held[c] != nil, fill: lit ? Ink.orange : Ink.cap)
+        let top = Self.cap(r, 9, down: held[c] != nil, fill: lit ? Ink.orange : Ink.cap)
         let legend = showLegends ? legends[c] : nil
         Ink.center(Ink.text(Panel.buttonNames[b], 12, lit ? Ink.black : Ink.paper, bold: true), CGPoint(x: top.midX, y: top.midY - (legend == nil ? 0 : 6)))
         if let l = legend { Ink.center(Ink.text(l, 9, lit ? Ink.c(0x0A0A0A, 0.7) : Ink.c(0xE8E4DC, 0.45)), CGPoint(x: top.midX, y: top.maxY - 11)) }
@@ -371,7 +390,7 @@ final class PanelView: NSView {
 
     private func drawKey(_ k: Int, _ r: CGRect) {
         let lit = state.key_leds >> UInt32(k) & 1 == 1, c = Control.key(k), black = Panel.blackKeys.contains(k)
-        let top = cap(r, 12, down: held[c] != nil, fill: black ? Ink.cap : Ink.c(0x393531))
+        let top = Self.cap(r, 12, down: held[c] != nil, fill: black ? Ink.cap : Ink.c(0x393531))
         let slot = CGRect(x: top.midX - 4, y: top.minY + 16, width: 8, height: top.height - 58)
         if lit {
             Ink.c(0xF97316, 0.28).setFill()
@@ -432,17 +451,17 @@ final class PanelView: NSView {
         Ink.orange.setFill(); p.fill()
     }
 
+    static func status(_ s: hm_state_t) -> (String, NSColor) {
+        guard s.loaded >= 0 else { return ("HORS PROJET", Ink.c(0xE8E4DC, 0.5)) }
+        let edited = s.unsaved >> UInt32(s.loaded) & 1 == 1
+        return ("PROJET " + ["A", "B", "C", "D"][Int(s.loaded) & 3] + (edited ? " · À ENREGISTRER" : " · ENREGISTRÉ"), edited ? Ink.orange : Ink.c(0xE8E4DC, 0.5))
+    }
     private func drawCaption() {
         let y = captionBox.minY + 9
         let said = hover.map(Panel.hint) ?? guestHint
         let left = said ?? "Espace : lecture · clic droit : garder enfoncé · molette ou glisser : tourner"
         Ink.text(left, 11.5, Ink.c(0xE8E4DC, said == nil ? 0.5 : 0.95)).draw(at: CGPoint(x: 10, y: y))
-        var right = "HORS PROJET", color = Ink.c(0xE8E4DC, 0.5)
-        if state.loaded >= 0 {
-            let edited = state.unsaved >> UInt32(state.loaded) & 1 == 1
-            right = "PROJET " + ["A", "B", "C", "D"][Int(state.loaded) & 3] + (edited ? " · À ENREGISTRER" : " · ENREGISTRÉ")
-            if edited { color = Ink.orange }
-        }
+        var (right, color) = Self.status(state)
         if let p = problem { right = p; color = Ink.orange }
         let t = Ink.text(right, 11.5, color, bold: true)
         t.draw(at: CGPoint(x: captionBox.maxX - 10 - t.size().width, y: y))

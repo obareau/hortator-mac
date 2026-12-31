@@ -69,6 +69,36 @@ bool hm_project_info(const uint8_t *record, const uint8_t *locks, const uint8_t 
 bool hm_project_same(const uint8_t *record, const uint8_t *other);      /* HM_RECORD octets ; la piste choisie ne compte pas */
 void hm_slots(hm_slot_t slots[4]);
 
+/* Les pas des huit pistes, tels que la machine les montre (une piste qui suit Grids : le motif de Grids). */
+typedef struct {
+    bool on, acc, slide, tie, locked;           /* locked : des verrous de réglage sont posés sur ce pas */
+    uint8_t rat, cond;                          /* frappes - 1 ; probabilité, codes de la machine (0 : 100 %) */
+    int8_t nt, micro;                           /* demi-tons depuis do 4 ; centièmes de pas, -50..50 */
+} hm_step_t;
+enum { HM_PLAIN, HM_ACID, HM_SMPL, HM_CHOP };   /* ce que veut dire la note, et si la piste se lie */
+typedef struct {
+    char model[8];
+    uint8_t kind, grids, length, division, position;    /* grids : 1..3, ses pas ne s'éditent pas ; position : le pas joué */
+    int8_t new_note;                            /* celle d'un pas qu'on allume */
+    bool muted, solo, mute_waiting;
+    hm_step_t step[64];
+} hm_track_t;
+typedef struct {
+    hm_track_t track[8];
+    char name[13];
+    int32_t loaded;                             /* le motif lu : à redonner tel quel à chaque écriture */
+    uint8_t variation, variations, queued;      /* 0..7 ; un bit par variation remplie ; queued : 1..8, 0 aucune */
+    bool song, playing;                         /* song : une SONG joue, rien ne s'édite */
+} hm_pattern_t;
+void hm_pattern(hm_pattern_t *p);
+void hm_step(const hm_pattern_t *seen, uint32_t track, uint32_t step, hm_step_t value);   /* sans effet si le projet ou la variation a changé */
+void hm_length(const hm_pattern_t *seen, uint32_t track, uint32_t length);        /* 1..64 */
+void hm_division(const hm_pattern_t *seen, uint32_t track, uint32_t division);    /* 0..9 : 1/4 1/8 1/16 1/32 8T 16T 1/2 1/1 2BAR 4BAR */
+void hm_select(uint32_t track);
+void hm_mute(uint32_t track);                   /* bascule, tout de suite ou à la mesure selon le réglage de la machine */
+void hm_solo(uint32_t track);
+void hm_variation(uint32_t v);                  /* en lecture : au début de la mesure ; deux fois : au pas suivant */
+
 hm_state_t hm_state(void);
 void hm_screen(uint16_t *rgb565);       /* 240 x 240 */
 void hm_take_peaks(float *left, float *right);  /* le plus fort depuis le dernier appel */
@@ -79,3 +109,4 @@ const char *hm_version(void);
 void eng_test_mute(uint32_t track);     /* bascule */
 void eng_test_fill(void);
 void eng_test_bpm(uint32_t bpm);
+void eng_test_track(uint32_t track, uint32_t acid, uint32_t grids);

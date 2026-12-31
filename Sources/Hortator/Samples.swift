@@ -205,6 +205,8 @@ final class SampleBank {
         guard let back = was.back else { return sets(0) }
         back { if $0 { sets(0) } }
     }
+    /// Un changement fait ailleurs (les pas) prend sa place dans la même suite d'annulations.
+    func remember(back: @escaping (@escaping (Bool) -> Void) -> Void) { past.append(Step(sets: [], back: back)) }
     /// Remplace plusieurs jeux d'un coup, à la suite d'un projet ouvert ; `back` rend le projet d'avant.
     func replace(_ new: [(Int, [Sample])], back: @escaping (@escaping (Bool) -> Void) -> Void, _ done: @escaping (String?) -> Void) {
         var was: [(Int, [Sample])] = []

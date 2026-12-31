@@ -336,13 +336,28 @@ final class TakesView: NSView, NSDraggingSource {
 final class Desk: NSView {
     static let design = CGSize(width: PanelView.design.width, height: PanelView.design.height + TakesView.design.height)
     let machine = PanelView(frame: CGRect(origin: .zero, size: PanelView.design)), shelf = TakesView(frame: CGRect(origin: .zero, size: TakesView.design))
+    lazy var steps = StepsView(machine, shelf.samples.bank)
+    /// La face visible : la machine, ou son dos avec les pas.
+    var wide = false {
+        didSet {
+            guard wide != oldValue else { return }
+            machine.releaseAll()
+            machine.isHidden = wide; steps.isHidden = !wide
+            if wide { steps.refresh() }
+            window?.makeFirstResponder(wide ? steps : machine)
+        }
+    }
+    private func hint(_ h: String?) { machine.guestHint = h; steps.guestHint = h }
     private var said = -10.0
     override init(frame: NSRect) {
         super.init(frame: frame)
-        addSubview(machine); addSubview(shelf)
+        addSubview(machine); addSubview(steps); addSubview(shelf)
+        steps.isHidden = true
+        machine.onFlip = { [weak self] in self?.wide = true }
+        steps.onFlip = { [weak self] in self?.wide = false }
         registerForDraggedTypes([.fileURL])
-        shelf.onHint = { [weak self] h in if let self, CACurrentMediaTime() > self.said + 5 { self.machine.guestHint = h } }
-        shelf.onSay = { [weak self] s in self?.said = CACurrentMediaTime(); self?.machine.guestHint = s }
+        shelf.onHint = { [weak self] h in if let self, CACurrentMediaTime() > self.said + 5 { self.hint(h) } }
+        shelf.onSay = { [weak self] s in self?.said = CACurrentMediaTime(); self?.hint(s) }
         place()
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -353,7 +368,8 @@ final class Desk: NSView {
         let x = (bounds.width - w) / 2, y = (bounds.height - Desk.design.height * k) / 2
         machine.frame = CGRect(x: x, y: y, width: w, height: PanelView.design.height * k)
         shelf.frame = CGRect(x: x, y: y + PanelView.design.height * k, width: w, height: TakesView.design.height * k)
-        machine.needsDisplay = true; shelf.needsDisplay = true
+        steps.frame = machine.frame
+        steps.needsDisplay = true; machine.needsDisplay = true; shelf.needsDisplay = true
     }
     override func draw(_ r: NSRect) { Ink.black.setFill(); r.fill() }
 

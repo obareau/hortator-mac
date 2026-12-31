@@ -18,6 +18,7 @@ enum Panel {
     static let octTray = CGRect(x: 66, y: 346, width: 298, height: 60)
     static let input = CGRect(x: 834, y: 378, width: 332, height: 24)
     static let output = CGRect(x: 834, y: 407, width: 332, height: 24)
+    static let flip = CGRect(x: 834, y: 18, width: 332, height: 26)       // le même endroit sur les deux faces
     static let keyTray = CGRect(x: 28, y: 440, width: 1144, height: 296)
 
     static let buttonNames = ["FX", "SCL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC", "OCT-", "OCT+"]
