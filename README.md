@@ -61,6 +61,14 @@ Elle attend le premier son ou PLAY : la prise commence net, sans blanc à couper
 Les prises se rangent à côté : un clic les écoute, un glisser les envoie dans Logic ou le Finder, un clic droit les renomme ou les met à la corbeille.
 Le son est pris à la sortie de la machine, donc après son bouton MASTER. Quitter en pleine prise la garde.
 
+### Piste par piste
+
+L'inverseur **MIX / PISTES** sous la touche (ou ⇧⌘R) se règle avant la prise. Sur PISTES, la prise garde son mix et range à côté, dans un dossier « … pistes », un WAV stéréo par piste entendue et un pour les effets partagés (chorus, delay, réverbe).
+Tous commencent au même échantillon et ont la même longueur. Sur l'étagère, le petit tiroir noir de la prise les contient : le glisser les envoie tous d'un coup, le reste de l'étiquette ne donne que le mix.
+
+Chaque piste est prise après ses propres effets, sa coupure, son LEVEL et son PAN. Remises ensemble à niveau égal, elles refont le mix, sauf ce que la machine n'applique qu'à la somme : limiteur et saturation de sortie, SPEAKER EQ, effets PERFORM et métronome.
+Une piste sans limiteur peut dépasser le maximum d'un WAV avec MASTER à fond : l'app le dit, il suffit de baisser MASTER.
+
 ## Ses propres samples
 
 L'onglet **SAMPLES**, sous la machine, ouvre les trois jeux USR1 à USR3 du firmware, de 16 sons chacun.
@@ -111,7 +119,7 @@ Envoyer vers un bus IAC l'enlève de « Toutes les entrées », sinon chaque fra
 
 ## Pas encore là
 
-Prises piste par piste, Bluetooth et audio USB de la vraie machine.
+Bluetooth et audio USB de la vraie machine.
 
 ## Construire
 
@@ -119,7 +127,7 @@ Prises piste par piste, Bluetooth et audio USB de la vraie machine.
 bash build_app.sh --install
 ```
 
-Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-midi-sortie` compare les notes envoyées au son, à l'échantillon près, puis mesure leur arrivée ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près ; `--selftest-pas` édite les pas à la souris (simulée) et les relit dans la machine.
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-midi-sortie` compare les notes envoyées au son, à l'échantillon près, puis mesure leur arrivée ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon, et la somme des pistes au mix ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware ; `--selftest-decoupe` découpe une boucle connue et vérifie que la machine la rejoue à la milliseconde ; `--selftest-projets` garde, ouvre et annule, et compare le son à l'échantillon près ; `--selftest-pas` édite les pas à la souris (simulée) et les relit dans la machine.
 Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
 
 - `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.

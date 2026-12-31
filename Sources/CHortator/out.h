@@ -7,3 +7,7 @@ uint64_t eng_position(void);
 void eng_out_mode(uint32_t m);
 void eng_send_clock(int on);
 uint32_t eng_sends_clock(void);
+
+#define ENG_STEMS 9u            /* huit pistes, puis les effets */
+#define ENG_TAP 1024u           /* un anneau, rangé au numéro de l'échantillon */
+const float *eng_stem(uint32_t k, uint32_t side);

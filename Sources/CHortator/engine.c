@@ -15,7 +15,20 @@ static void eng_keys_begin(void), eng_keys_end(void), eng_midi_begin(void), eng_
 #define midi_block(x) MB_##x
 #define MB_void midi_block_(void)
 #define MB_ (eng_midi_begin(), midi_block_(), eng_midi_end())
+/* Les pistes séparées. Le firmware sait les donner à l'USB (10 CH), mono et en 16 bits ; on prend sa place à ces deux
+ * points, avec toute la précision et le PAN. Le dernier argument distingue l'appel (n) de la définition (uint32_t n),
+ * qui garde un nom à elle et ne sert plus. */
+#include <stdint.h>
+static void eng_tap(uint32_t n, uint32_t k, const int32_t *b, int32_t lvl), eng_tap_wet(uint32_t n, const int32_t *w);
+#define usb8_track_tap(k, b, l, n) TT_##n, k, b, l)
+#define TT_uint32_t usb8_track_tap_(uint32_t
+#define TT_n eng_tap(n
+#define usb8_wet_tap(w, n) WT_##n, w)
+#define WT_uint32_t usb8_wet_tap_(uint32_t
+#define WT_n eng_tap_wet(n
 #include "upstream/tests/sim_core.c"
+#undef usb8_track_tap
+#undef usb8_wet_tap
 #undef trigger
 #undef glide
 #undef keyboard_block
@@ -110,10 +123,65 @@ static struct track *eng_hit(struct track *t, const void *voice, int glide)
         mo_new |= 1u << k;
     return t;
 }
+/* ---- les pistes séparées : T1..T8, puis le retour des effets (chorus, delay, réverbe). Au niveau du mix, avant le limiteur. */
+static float tap[ENG_STEMS][2][ENG_TAP];
+static uint64_t tap_at;
+static uint32_t tap_seen, tap_usb;
+static void tap_begin(void)
+{
+    uint32_t k;
+    tap_at = mn_now();
+    tap_seen = 1;
+    for (k = 0; k < ENG_STEMS; k++) {
+        memset(&tap[k][0][tap_at % ENG_TAP], 0, CTL * sizeof(float));
+        memset(&tap[k][1][tap_at % ENG_TAP], 0, CTL * sizeof(float));
+    }
+    tap_usb = usb10;            /* ouvre les deux points, jusqu'au second, à la fin du même bloc */
+    usb10 = 1;
+}
+static float tap_gain(void)     /* le MASTER du mix, puis Q15 -> la sortie (OUT_SHIFT) */
+{
+    return (float)(fx_usb_fixed ? MASTER_FULL : (int32_t)song.master_q12) * (1.0f / 4096.0f / 65536.0f);
+}
+static void eng_tap(uint32_t n, uint32_t k, const int32_t *b, int32_t lvl)
+{
+    int32_t pan = trk[k].p[P_PAN], gl = 4096 - (pan > 0 ? pan * 64 : 0), gr = 4096 + (pan < 0 ? pan * 64 : 0);
+    float g = tap_gain() / 4096.0f, *l = &tap[k][0][tap_at % ENG_TAP], *r = &tap[k][1][tap_at % ENG_TAP];
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        int32_t x = clamp(((b[i] >> 2) * lvl) >> 10, -524287, 524287);      /* le x de mix_part */
+        l[i] = (float)x * (float)gl * g;
+        r[i] = (float)x * (float)gr * g;
+    }
+}
+static void eng_tap_wet(uint32_t n, const int32_t *w)
+{
+    float g = tap_gain(), *l = &tap[NTRK][0][tap_at % ENG_TAP], *r = &tap[NTRK][1][tap_at % ENG_TAP];
+    static float tap_dc[ENG_STEMS][2];
+    uint32_t i, k, s;
+    for (i = 0; i < n; i++) {
+        l[i] = ((float)w[i] + (dpp.side ? (float)dly_side[i] : 0.0f)) * g;
+        r[i] = (float)w[i] * g;
+    }
+    usb10 = (uint8_t)tap_usb;
+    /* le filtre anti-continu du mix (dc_block) est linéaire : passé sur chaque piste, leur somme le refait */
+    for (k = 0; k < ENG_STEMS; k++)
+        for (s = 0; s < 2u; s++) {
+            float dc = tap_dc[k][s], *o = &tap[k][s][tap_at % ENG_TAP];
+            for (i = 0; i < n; i++) {
+                dc += (o[i] - dc) * (1.0f / 4096.0f);
+                o[i] -= dc;
+            }
+            tap_dc[k][s] = dc > 1e-9f || dc < -1e-9f ? dc : 0.0f;
+        }
+}
+const float *eng_stem(uint32_t k, uint32_t side) { return tap[k][side]; }
+
 /* au début de chaque bloc : les notes finies au bloc d'avant */
 static void eng_keys_begin(void)
 {
     uint32_t k;
+    tap_begin();
     for (k = 0; k < NTRK; k++) {
         const dvoice_t *v = &trk[k].v[0];
         if (!mn[k].on)
@@ -145,6 +213,9 @@ static void eng_midi_end(void) { mo_phase = 0; }
 /* après chaque demi-tampon : l'horloge que le firmware a programmée (GLO SYNC), ramenée à l'échantillon */
 static void eng_half(void)
 {
+    if (!tap_seen)              /* SAFE START : le firmware se tait, rien n'est passé par ici */
+        memset(tap, 0, sizeof tap);
+    tap_seen = 0;
     while (mout.r != mout.w) {
         uint32_t i = mout.r++ % MOUT_Q;
         uint64_t off = (((uint64_t)(mout.due[i] - mout.t0) << 16) + MOUT_TPS_Q16 / 2u) / MOUT_TPS_Q16;

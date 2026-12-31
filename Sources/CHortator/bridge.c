@@ -140,15 +140,15 @@ void hm_out_wait(uint32_t us)
 
 /* ---- l'enregistrement */
 #define REC_FRAMES (1u << 19)
-static float rec_ring[2u * REC_FRAMES];
+static float rec_ring[2u * REC_FRAMES], stem_ring[ENG_STEMS][2u * REC_FRAMES];
 static _Atomic uint32_t rec_w, rec_r, rec_done, rec_lost;
 static uint32_t rec_sent;       /* sous rec_lock */
 static os_unfair_lock rec_lock = OS_UNFAIR_LOCK_INIT;
 static enum { REC_OFF, REC_ARMED, REC_ON } rec;         /* fil audio */
 
-static void rec_block(const float *a, uint32_t n)
+static void rec_block(const float *a, uint32_t n, uint64_t pos)
 {
-    uint32_t i = 0, w;
+    uint32_t i = 0, w, k, j;
     if (rec == REC_OFF)
         return;
     if (rec == REC_ARMED) {
@@ -163,6 +163,14 @@ static void rec_block(const float *a, uint32_t n)
     if (REC_FRAMES - (w - atomic_load_explicit(&rec_r, memory_order_acquire)) < n - i) {
         atomic_fetch_add_explicit(&rec_lost, n - i, memory_order_relaxed);
         return;
+    }
+    for (k = 0; k < ENG_STEMS; k++) {
+        const float *l = eng_stem(k, 0), *r = eng_stem(k, 1);
+        for (j = i; j < n; j++) {
+            uint32_t to = 2u * ((w + j - i) % REC_FRAMES), from = (uint32_t)((pos + j) % ENG_TAP);
+            stem_ring[k][to] = l[from];
+            stem_ring[k][to + 1u] = r[from];
+        }
     }
     for (; i < n; i++, w++) {
         rec_ring[2u * (w % REC_FRAMES)] = a[2u * i];
@@ -184,6 +192,15 @@ uint32_t hm_record(bool on)
 }
 uint32_t hm_record_done(void) { return atomic_load_explicit(&rec_done, memory_order_acquire); }
 uint32_t hm_record_lost(void) { return atomic_load_explicit(&rec_lost, memory_order_relaxed); }
+uint32_t hm_record_ready(void) { return atomic_load_explicit(&rec_w, memory_order_acquire) - atomic_load_explicit(&rec_r, memory_order_relaxed); }
+void hm_record_stem(uint32_t k, float *out, uint32_t frames)
+{
+    uint32_t r = atomic_load_explicit(&rec_r, memory_order_relaxed), i;
+    for (i = 0; k < ENG_STEMS && i < frames; i++) {
+        out[2u * i] = stem_ring[k][2u * ((r + i) % REC_FRAMES)];
+        out[2u * i + 1u] = stem_ring[k][2u * ((r + i) % REC_FRAMES) + 1u];
+    }
+}
 uint32_t hm_record_read(float *out, uint32_t frames)
 {
     uint32_t r = atomic_load_explicit(&rec_r, memory_order_relaxed), n = atomic_load_explicit(&rec_w, memory_order_acquire) - r, i;
@@ -448,12 +465,14 @@ void hm_render(float *left, float *right, uint32_t frames, uint64_t host_time)
     while (frames) {
         uint32_t n = frames < 128u ? frames : 128u, i;
         const float *a;
+        uint64_t pos;
         take_events(done);
         done += n;
+        pos = eng_position();
         fresh_frame |= sim_render(n) != 0;
         send_out();
         a = sim_audio();
-        rec_block(a, n);
+        rec_block(a, n, pos);
         sample_step(n);
         for (i = 0; i < n; i++) {
             float l = a[2u * i], r = a[2u * i + 1u];

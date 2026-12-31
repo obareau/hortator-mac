@@ -236,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSWorkspace.shared.open(Project.folder)
     }
     @objc func record() { shelf.recorder.toggle() }
+    @objc func splitTakes() { shelf.toggleSplit() }
     @objc func undo() { shelf.samples.bank.undo() }
     @objc func addSamples() {
         let p = NSOpenPanel()
@@ -260,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if i.action == #selector(toggleLegends) { i.state = view.showLegends ? .on : .off }
         if i.action == #selector(flip) { i.title = desk.wide ? "Revenir à la machine" : "Les pas en grand" }
         if i.action == #selector(record) { i.title = shelf.recorder.state.phase == .idle ? "Enregistrer une prise" : "Arrêter la prise" }
+        if i.action == #selector(splitTakes) { i.state = shelf.recorder.split ? .on : .off; return shelf.recorder.state.phase == .idle }
         if i.action == #selector(undo) { return shelf.samples.bank.canUndo && !shelf.projects.busy }
         if i.action == #selector(chooseProject) || i.action == #selector(keepProject) { return !shelf.projects.busy && !shelf.samples.bank.busy }
         if i.action == #selector(addSamples) { return !shelf.samples.bank.busy }
@@ -287,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                             item("Ouvrir un projet…", #selector(chooseProject), "O"),
                             item("Ouvrir le dossier des projets", #selector(revealProjects)), .separator(),
                             item("Enregistrer une prise", #selector(record), "r"),
+                            item("Prendre aussi les pistes séparées", #selector(splitTakes), "R"),
                             item("Ouvrir le dossier des prises", #selector(revealTakes)), .separator(),
                             item("Ajouter des samples…", #selector(addSamples), "o"),
                             item("Annuler le dernier changement (pas, samples, projet ouvert)", #selector(undo), "z"), .separator(),

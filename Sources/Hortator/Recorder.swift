@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import Accelerate
 import CHortator
 import Foundation
 
@@ -59,11 +60,21 @@ final class Recorder {
     }()
     /// Une prise vient d'être rangée (fil principal).
     var onTake: ((URL) -> Void)?
+    /// Une piste a dépassé le maximum d'un WAV 24 bits (fil principal).
+    var onClip: ((String) -> Void)?
+    /// Écrire aussi chaque piste à part. Lu au départ d'une prise.
+    var split: Bool { get { lock.lock(); defer { lock.unlock() }; return wantsSplit } set { lock.lock(); wantsSplit = newValue; lock.unlock() } }
+    private var wantsSplit = false
+
+    /// Les pistes d'une prise, dans un dossier du même nom à côté d'elle.
+    static func stemFolder(_ take: URL) -> URL { take.deletingLastPathComponent().appendingPathComponent(take.deletingPathExtension().lastPathComponent + " pistes", isDirectory: true) }
+    private struct Stem { let file: WavFile; var peak: Float = 0 }
+    private var stems: [Stem] = []
 
     private let queue = DispatchQueue(label: "hortator.prises", qos: .userInitiated), lock = NSLock()
     private var timer: DispatchSourceTimer?, file: WavFile?, live = Live()
     private var sent: UInt32 = 0, stopping = false, binPeak: Float = 0, binFrames = 0
-    private var buffer = [Float](repeating: 0, count: 2 * 16_384)
+    private var buffer = [Float](repeating: 0, count: 2 * 16_384), splitting = false
     private static let bin = 1024, longest = 4 * 3600 * WavFile.rate      // 4 h : sous la limite de 4 Go d'un WAV
 
     var state: Live { lock.lock(); defer { lock.unlock() }; return live }
@@ -75,7 +86,7 @@ final class Recorder {
         queue.async { [self] in
             guard timer == nil else { return }
             update { $0 = Live(phase: .waiting) }
-            stopping = false; binPeak = 0; binFrames = 0
+            stopping = false; binPeak = 0; binFrames = 0; splitting = split
             sent = hm_record(true)
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now(), repeating: .milliseconds(40))
@@ -101,10 +112,18 @@ final class Recorder {
     private func drain() {
         let last = stopping && hm_record_done() == sent      // lu avant de vider : après, plus rien n'arrive
         while true {
-            let n = Int(hm_record_read(&buffer, UInt32(buffer.count / 2)))
+            let n = min(Int(hm_record_ready()), buffer.count / 2)
             if n == 0 { break }
             do {
-                if file == nil { file = try create() ; update { $0.phase = .running } }
+                if file == nil { try create(); update { $0.phase = .running } }
+                for k in stems.indices {
+                    hm_record_stem(UInt32(k), &buffer, UInt32(n))
+                    try buffer.withUnsafeBufferPointer { try stems[k].file.write(UnsafeBufferPointer(rebasing: $0[0..<(2 * n)])) }
+                    var top: Float = 0
+                    vDSP_maxmgv(buffer, 1, &top, vDSP_Length(2 * n))
+                    stems[k].peak = max(stems[k].peak, top)
+                }
+                _ = hm_record_read(&buffer, UInt32(n))
                 try buffer.withUnsafeBufferPointer { try file!.write(UnsafeBufferPointer(rebasing: $0[0..<(2 * n)])) }
             } catch {
                 _ = hm_record(false)
@@ -130,22 +149,36 @@ final class Recorder {
         if let f = file {
             do { try f.close() } catch { p = p ?? "PRISE INCOMPLÈTE : " + error.localizedDescription }
             let u = f.url
+            for s in stems { do { try s.file.close() } catch { p = p ?? "PISTES INCOMPLÈTES : " + error.localizedDescription } }
+            // une piste restée muette ne laisse pas de fichier vide derrière elle
+            for s in stems where s.peak < 1e-5 { try? FileManager.default.removeItem(at: s.file.url) }
+            let clipped = stems.filter { $0.peak > 1 }.map { $0.file.url.deletingPathExtension().lastPathComponent }
+            if !clipped.isEmpty { DispatchQueue.main.async { self.onClip?(clipped.joined(separator: ", ")) } }
+            if !stems.isEmpty { rmdir(Recorder.stemFolder(u).path) }        // ne retire qu'un dossier vide
             DispatchQueue.main.async { self.onTake?(u) }
         }
-        file = nil
+        file = nil; stems = []
         update { $0 = Live(problem: p) }
     }
 
-    private func create() throws -> WavFile {
+    private func create() throws {
         try FileManager.default.createDirectory(at: Recorder.folder, withIntermediateDirectories: true)
         let s = hm_state(), f = DateFormatter()
         f.locale = Locale(identifier: "fr_FR"); f.dateFormat = "yyyy-MM-dd HH'h'mm ss"
         let base = "Hortator " + (s.loaded >= 0 ? ["A", "B", "C", "D"][Int(s.loaded) & 3] + " " : "") + "\(s.bpm) BPM " + f.string(from: Date())
-        return try WavFile(Recorder.free(base, in: Recorder.folder))
+        let u = Recorder.free(base, in: Recorder.folder)
+        file = try WavFile(u)
+        guard splitting else { return }
+        let d = Recorder.stemFolder(u)
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: false)
+        var p = hm_pattern_t()
+        hm_pattern(&p)
+        let names = withUnsafeBytes(of: &p.track) { b in (0..<8).map { k in "\(k + 1) " + Lane(b.load(fromByteOffset: k * MemoryLayout<hm_track_t>.stride, as: hm_track_t.self)).model } } + ["9 EFFETS"]
+        for n in names { stems.append(Stem(file: try WavFile(d.appendingPathComponent(n.replacingOccurrences(of: "/", with: "-") + ".wav")))) }
     }
     static func free(_ base: String, in folder: URL) -> URL {
         var u = folder.appendingPathComponent(base + ".wav"), n = 2
-        while FileManager.default.fileExists(atPath: u.path) { u = folder.appendingPathComponent("\(base) (\(n)).wav"); n += 1 }
+        while FileManager.default.fileExists(atPath: u.path) || FileManager.default.fileExists(atPath: stemFolder(u).path) { u = folder.appendingPathComponent("\(base) (\(n)).wav"); n += 1 }
         return u
     }
 }

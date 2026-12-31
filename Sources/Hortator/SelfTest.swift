@@ -182,6 +182,56 @@ enum SelfTest {
         RunLoop.main.add(t, forMode: .common)
         r.finish(); t.invalidate(); wait(0.1)
         check("quitter en pleine prise la garde", got.count == 2 && samples(got[1]).count > 44_100)
+
+        // les pistes séparées : remises ensemble, elles doivent refaire le mix
+        func db(_ v: Double) -> String { String(format: "%.1f dB", 20 * log10(max(v, 1e-9))) }
+        func rms(_ a: [Float]) -> Double { (a.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(max(1, a.count))).squareRoot() }
+        func files(_ u: URL) -> [String: [Float]] {
+            let d = (try? FileManager.default.contentsOfDirectory(at: Recorder.stemFolder(u), includingPropertiesForKeys: nil)) ?? []
+            return Dictionary(uniqueKeysWithValues: d.map { ($0.deletingPathExtension().lastPathComponent, samples($0)) })
+        }
+        func take(_ seconds: Double) -> URL {
+            let n = got.count
+            r.start(); wait(0.1); _ = roll(seconds)
+            r.stop(); wait(0.1); _ = roll(0.2)
+            let end = Date(timeIntervalSinceNow: 20)
+            while r.state.phase != .idle, Date() < end { wait(0.05) }
+            wait(0.1)
+            if let p = r.state.problem { print("      (" + p + ")") }
+            return got.count == n + 1 ? got[n] : URL(fileURLWithPath: "/rien")
+        }
+        var grain = 0.0         // le pire écart, dans l'unité du firmware (son mix est en entiers de 16 bits)
+        func gap(_ u: URL, _ stems: [String: [Float]], shift: Int = 0) -> Double {
+            let mix = samples(u)
+            var sum = [Float](repeating: 0, count: mix.count)
+            for s in stems.values { for i in 0..<min(s.count, sum.count - 2 * shift) { sum[i + 2 * shift] += s[i] } }
+            let d = zip(mix, sum).map { $0 - tanh(2 * $1) / 2 }      // la saturation douce du mix, seule chose que les pistes n'ont pas
+            grain = Double(d.map(abs).max() ?? 9) * 65_536
+            return rms(d) / rms(mix)
+        }
+        check("sans l'option, pas de dossier de pistes", got.allSatisfy { !FileManager.default.fileExists(atPath: Recorder.stemFolder($0).path) })
+        hm_master(380); _ = roll(1)                       // assez bas pour que le limiteur du mix ne touche à rien
+        r.split = true
+        let u = take(8), all = files(u)
+        print("      (" + all.sorted { $0.key < $1.key }.map { "\($0.key) \(db(Double($0.value.map(abs).max() ?? 0)))" }.joined(separator: ", ") + ")")
+        check("un fichier par piste entendue, tous de la même longueur que le mix", all.count >= 6 && all.values.allSatisfy { $0.count == samples(u).count })
+        let e = gap(u, all), worst = grain, late = gap(u, all, shift: 1)
+        print("      (somme des pistes contre le mix : écart \(db(e)), au pire \(String(format: "%.1f", worst)) unités sur 65 536 ; décalée d'un seul échantillon : \(db(late)))")
+        check("remises ensemble, elles refont le mix", e < 0.01 && worst < 5 && e < late)
+        for k in 1..<8 { hm_mute(UInt32(k)) }
+        _ = roll(3)
+        let one = take(3), solo = files(one)
+        check("sept pistes coupées : il ne reste que la première (\(solo.keys.sorted().joined(separator: ", ")))", solo.keys.filter { !$0.hasPrefix("9") }.count == 1 && solo.keys.contains { $0.hasPrefix("1 ") })
+        check("et elle refait le mix à elle seule", gap(one, solo) < 0.01 && grain < 5)
+        let t1 = Take(one, Date()); t1.stems = [Recorder.stemFolder(one)]
+        try? TakesView.move(t1, to: "Mon essai")
+        let moved = one.deletingLastPathComponent().appendingPathComponent("Mon essai.wav")
+        check("renommer emmène les pistes", samples(moved).count > 0 && files(moved).count == solo.count && files(one).isEmpty)
+        hm_master(1023); for k in 1..<8 { hm_mute(UInt32(k)) }
+        _ = roll(1)
+        let loud = files(take(6)).mapValues { Double($0.map(abs).max() ?? 0) }
+        print("      (MASTER à fond, la plus forte : \(db(loud.values.max() ?? 0)))")
+        check("MASTER à fond, aucune piste n'écrête", (loud.values.max() ?? 1) < 0.999)
         print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
         return fails
     }
@@ -1012,6 +1062,15 @@ enum SelfTest {
             desk.shelf.drawer = .projects
             for s in 0..<4 { var ok = false; desk.shelf.projects.keep(s) { _ in ok = true }; while !ok { _ = play(0.03); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) } }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+        }
+        if CommandLine.arguments.contains("--pistes") {
+            desk.shelf.recorder.split = true
+            for _ in 0..<2 {
+                desk.shelf.recorder.start(); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)); _ = play(5)
+                desk.shelf.recorder.stop(); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)); _ = play(0.2)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))
+                for k in [2, 5] { hm_mute(UInt32(k)) }; _ = play(3)
+            }
         }
         if CommandLine.arguments.contains("--samples") { desk.shelf.drawer = .samples }
         if let i = CommandLine.arguments.firstIndex(of: "--boucle"), let s = try? Source(URL(fileURLWithPath: CommandLine.arguments[i + 1]), trim: false) { desk.shelf.samples.open(s) {} }

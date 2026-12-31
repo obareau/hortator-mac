@@ -49,6 +49,9 @@ void hm_out_wait(uint32_t microseconds);                /* rend la main dès qu'
 uint32_t hm_record(bool on);            /* armer (attend le premier son ou PLAY) ou arrêter ; rend le numéro de l'ordre */
 uint32_t hm_record_done(void);          /* le dernier ordre exécuté par le fil audio */
 uint32_t hm_record_read(float *stereo, uint32_t frames);        /* un seul lecteur */
+#define HM_STEMS 9                      /* huit pistes, puis le retour des effets : leur somme est le mix avant son limiteur */
+uint32_t hm_record_ready(void);         /* trames en attente */
+void hm_record_stem(uint32_t k, float *stereo, uint32_t frames);     /* au plus hm_record_ready() ; avant le hm_record_read des mêmes trames */
 uint32_t hm_record_lost(void);          /* trames perdues depuis l'armement, faute de lecteur */
 
 /* Les jeux de samples USR1..3 (k 0..2), images identiques à celles de la flash. */

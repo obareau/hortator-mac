@@ -4,7 +4,7 @@ import AVFoundation
 
 final class Take {
     let url: URL, date: Date
-    var seconds = 0.0, peaks: [Float]?
+    var seconds = 0.0, peaks: [Float]?, stems: [URL] = []
     init(_ u: URL, _ d: Date) { url = u; date = d }
     var name: String { url.deletingPathExtension().lastPathComponent }
 }
@@ -28,12 +28,14 @@ final class TakesView: NSView, NSDraggingSource {
     var muted = false
     private(set) var takes: [Take] = []
     private var player: AVAudioPlayer?, playing: Take?
-    private var scroll: CGFloat = 0, live = Recorder.Live(), pressed: (take: Take, at: CGPoint)?, dragged = false, recDown = false
+    private var scroll: CGFloat = 0, live = Recorder.Live(), pressed: (take: Take, at: CGPoint, stems: Bool)?, dragged = false, recDown = false
     private var timer: Timer?
     private let reading = DispatchQueue(label: "hortator.ondes", qos: .utility)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        recorder.split = UserDefaults.standard.bool(forKey: "prise.pistes")
+        recorder.onClip = { [weak self] n in self?.onSay?("PISTES TROP FORTES, ÉCRÊTÉES : \(n) — baisse MASTER et recommence") }
         recorder.onTake = { [weak self] _ in self?.reload(); self?.scroll = 0 }
         samples.isHidden = true
         samples.onHint = { [weak self] in self?.onHint?($0) }
@@ -85,6 +87,10 @@ final class TakesView: NSView, NSDraggingSource {
             if let t = old[u.path], t.date == d { return t }
             return Take(u, d)
         }.sorted { ($0.date, $0.name) > ($1.date, $1.name) }
+        for t in takes {
+            let s = (try? FileManager.default.contentsOfDirectory(at: Recorder.stemFolder(t.url), includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+            t.stems = s.filter { $0.pathExtension.lowercased() == "wav" }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        }
         for t in takes where t.peaks == nil {
             reading.async { [weak self] in
                 let (s, p) = TakesView.read(t.url)
@@ -118,6 +124,10 @@ final class TakesView: NSView, NSDraggingSource {
     private let button = CGRect(x: 32, y: 14, width: 60, height: 60)
     private var shelf: CGRect { CGRect(x: Self.first, y: 0, width: Self.design.width - Self.first - PanelView.margin, height: Self.design.height) }
     private func tab(_ d: Drawer) -> CGRect { CGRect(x: 200, y: 4 + CGFloat(d.rawValue) * 29, width: 82, height: 26) }
+    private let mode = CGRect(x: 106, y: 61, width: 84, height: 19)
+    /// Sur une étiquette, le tiroir noir qui contient ses pistes.
+    private func strip(_ r: CGRect) -> CGRect { CGRect(x: r.maxX - 44, y: r.minY + 6, width: 36, height: 44) }
+    private func onStrip(_ p: CGPoint) -> Take? { hit(p).flatMap { t in !t.stems.isEmpty && strip(box(takes.firstIndex { $0 === t }!)).contains(p) ? t : nil } }
     private var liveShown: Bool { live.phase == .running }
     private func box(_ i: Int) -> CGRect {
         CGRect(x: Self.first + CGFloat(i + (liveShown ? 1 : 0)) * (Self.tile.width + Self.gap) - scroll, y: 4, width: Self.tile.width, height: Self.tile.height)
@@ -135,10 +145,10 @@ final class TakesView: NSView, NSDraggingSource {
         if e.modifierFlags.contains(.control) { return rightMouseDown(with: e) }
         dragged = false
         for d in [Drawer.projects, .takes, .samples] where tab(d).contains(p) { drawer = d; return }
-        if button.insetBy(dx: -6, dy: -6).contains(p) { recDown = true; recorder.toggle(); needsDisplay = true } else { pressed = hit(p).map { ($0, p) } }
+        if button.insetBy(dx: -6, dy: -6).contains(p) { recDown = true; recorder.toggle(); needsDisplay = true } else { if mode.contains(p) { return toggleSplit() }; pressed = hit(p).map { ($0, p, onStrip(p) != nil) } }
     }
     override func mouseDragged(with e: NSEvent) {
-        guard let (t, at) = pressed, !dragged, hypot(point(e).x - at.x, point(e).y - at.y) > 5, let i = takes.firstIndex(where: { $0 === t }) else { return }
+        guard let (t, at, apart) = pressed, !dragged, hypot(point(e).x - at.x, point(e).y - at.y) > 5, let i = takes.firstIndex(where: { $0 === t }) else { return }
         dragged = true
         let item = NSDraggingItem(pasteboardWriter: t.url as NSURL), r = box(i)
         let f = CGRect(x: r.minX * scale, y: r.minY * scale, width: r.width * scale, height: r.height * scale)
@@ -148,10 +158,28 @@ final class TakesView: NSView, NSDraggingSource {
             self.drawTake(t, CGRect(origin: .zero, size: r.size))
             return true
         })
-        beginDraggingSession(with: [item], event: e, source: self)
+        guard apart else { beginDraggingSession(with: [item], event: e, source: self); return }
+        let s = strip(CGRect(origin: .zero, size: r.size)), from = strip(r)
+        let items = t.stems.enumerated().map { i, u -> NSDraggingItem in
+            let d = NSDraggingItem(pasteboardWriter: u as NSURL)
+            d.setDraggingFrame(CGRect(x: (from.minX + CGFloat(i) * 4) * scale, y: (from.minY + CGFloat(i) * 2) * scale, width: s.width * scale, height: s.height * scale), contents: NSImage(size: CGSize(width: s.width * scale, height: s.height * scale), flipped: true) { [weak self] _ in
+                guard let self, let g = NSGraphicsContext.current?.cgContext else { return false }
+                g.scaleBy(x: self.scale, y: self.scale)
+                self.drawStrip(t, CGRect(origin: .zero, size: s.size))
+                return true
+            })
+            return d
+        }
+        beginDraggingSession(with: items, event: e, source: self)
+    }
+    func toggleSplit() {
+        guard live.phase == .idle else { onSay?("les pistes séparées se choisissent avant la prise"); return }
+        recorder.split.toggle()
+        UserDefaults.standard.set(recorder.split, forKey: "prise.pistes")
+        needsDisplay = true
     }
     override func mouseUp(with e: NSEvent) {
-        if let (t, _) = pressed, !dragged { listen(t) }
+        if let (t, _, _) = pressed, !dragged { listen(t) }
         pressed = nil; recDown = false; needsDisplay = true
     }
     func draggingSession(_ s: NSDraggingSession, sourceOperationMaskFor c: NSDraggingContext) -> NSDragOperation { .copy }
@@ -169,7 +197,11 @@ final class TakesView: NSView, NSDraggingSource {
     }
     override func mouseMoved(with e: NSEvent) {
         let p = point(e)
-        if button.insetBy(dx: -6, dy: -6).contains(p) { onHint?("ENREGISTRER (⌘R) — attend le premier son ou PLAY, puis écrit un WAV 24 bits") } else if hit(p) != nil {
+        if button.insetBy(dx: -6, dy: -6).contains(p) { onHint?("ENREGISTRER (⌘R) — attend le premier son ou PLAY, puis écrit un WAV 24 bits") } else if mode.contains(p) {
+            onHint?(recorder.split ? "PISTES : le mix, plus un WAV par piste et un pour les effets, calés ensemble" : "MIX : un seul WAV — clic pour prendre aussi les pistes séparées")
+        } else if let t = onStrip(p) {
+            onHint?("glisser : \(t.stems.count) pistes séparées, calées ensemble, vers Logic ou le Finder")
+        } else if hit(p) != nil {
             onHint?("clic : écouter · glisser : vers le Finder, Logic… · clic droit : renommer, montrer, corbeille")
         } else if tab(.samples).contains(p) {
             onHint?("tes propres sons, dans les jeux USR1 à USR3 de la machine")
@@ -194,17 +226,22 @@ final class TakesView: NSView, NSDraggingSource {
     override func rightMouseDown(with e: NSEvent) {
         guard let t = hit(point(e)) else { return }
         let m = NSMenu()
-        for (title, a) in [("Renommer…", #selector(rename)), ("Montrer dans le Finder", #selector(reveal)), ("Mettre à la corbeille", #selector(trash))] {
+        let apart = t.stems.isEmpty ? [] : [("Montrer les pistes séparées", #selector(revealStems))]
+        for (title, a) in [("Renommer…", #selector(rename)), ("Montrer dans le Finder", #selector(reveal))] + apart + [(t.stems.isEmpty ? "Mettre à la corbeille" : "Mettre à la corbeille, pistes comprises", #selector(trash))] {
             let i = NSMenuItem(title: title, action: a, keyEquivalent: "")
             i.target = self; i.representedObject = t; m.addItem(i)
         }
         NSMenu.popUpContextMenu(m, with: e, for: self)
     }
     @objc private func reveal(_ i: NSMenuItem) { if let t = i.representedObject as? Take { NSWorkspace.shared.activateFileViewerSelecting([t.url]) } }
+    @objc private func revealStems(_ i: NSMenuItem) { if let t = i.representedObject as? Take { NSWorkspace.shared.activateFileViewerSelecting(t.stems) } }
     @objc private func trash(_ i: NSMenuItem) {
         guard let t = i.representedObject as? Take else { return }
         if playing === t { listen(t) }
-        attempt("La prise n'a pas pu être mise à la corbeille.") { try FileManager.default.trashItem(at: t.url, resultingItemURL: nil) }
+        attempt("La prise n'a pas pu être mise à la corbeille.") {
+            try FileManager.default.trashItem(at: t.url, resultingItemURL: nil)
+            if !t.stems.isEmpty { try FileManager.default.trashItem(at: Recorder.stemFolder(t.url), resultingItemURL: nil) }
+        }
     }
     @objc private func rename(_ i: NSMenuItem) {
         guard let t = i.representedObject as? Take else { return }
@@ -219,7 +256,14 @@ final class TakesView: NSView, NSDraggingSource {
         guard !n.isEmpty, !n.hasPrefix("."), n != t.name else { return }
         if playing === t { listen(t) }
         // moveItem refuse d'écraser un fichier du même nom : l'erreur est montrée.
-        attempt("La prise n'a pas pu être renommée.") { try FileManager.default.moveItem(at: t.url, to: t.url.deletingLastPathComponent().appendingPathComponent(n + ".wav")) }
+        attempt("La prise n'a pas pu être renommée.") { try TakesView.move(t, to: n) }
+    }
+    /// La prise et ses pistes changent de nom ensemble, ou pas du tout.
+    static func move(_ t: Take, to n: String) throws {
+        let to = t.url.deletingLastPathComponent().appendingPathComponent(n + ".wav"), f = FileManager.default
+        try f.moveItem(at: t.url, to: to)
+        guard !t.stems.isEmpty else { return }
+        do { try f.moveItem(at: Recorder.stemFolder(t.url), to: Recorder.stemFolder(to)) } catch { try? f.moveItem(at: to, to: t.url); throw error }
     }
     private func attempt(_ message: String, _ f: () throws -> Void) {
         do { try f() } catch {
@@ -294,8 +338,26 @@ final class TakesView: NSView, NSDraggingSource {
         case .waiting: (top, low) = ("PRÊT", "attend le son")
         case .running: (top, low) = (Self.clock(live.seconds), "en cours")
         }
-        Ink.text(top, 15, live.phase == .idle ? Ink.paper : Ink.orange, bold: true).draw(at: CGPoint(x: 106, y: 26))
-        Ink.text(low, 10.5, Ink.c(0xE8E4DC, 0.55)).draw(at: CGPoint(x: 106, y: 47))
+        Ink.text(top, 15, live.phase == .idle ? Ink.paper : Ink.orange, bold: true).draw(at: CGPoint(x: 106, y: 15))
+        Ink.text(low, 10.5, Ink.c(0xE8E4DC, 0.55)).draw(at: CGPoint(x: 106, y: 36))
+        // un inverseur : le mix seul, ou le mix et ses pistes
+        let apart = recorder.split, slot = NSBezierPath(roundedRect: mode, xRadius: 5, yRadius: 5)
+        Ink.slot.setFill(); slot.fill(); Ink.edge.setStroke(); slot.lineWidth = 1; slot.stroke()
+        let left = CGRect(x: mode.minX, y: mode.minY, width: 32, height: mode.height), right = CGRect(x: left.maxX, y: mode.minY, width: mode.width - 32, height: mode.height)
+        (live.phase == .idle ? Ink.paper : Ink.edge).setFill()
+        NSBezierPath(roundedRect: (apart ? right : left).insetBy(dx: 2, dy: 2), xRadius: 3.5, yRadius: 3.5).fill()
+        let dark = live.phase == .idle ? Ink.black : Ink.paper, dim = Ink.c(0xE8E4DC, 0.45)
+        Ink.center(Ink.text("MIX", 9, apart ? dim : dark, bold: true), CGPoint(x: left.midX, y: left.midY))
+        Ink.center(Ink.text("PISTES", 9, apart ? dark : dim, bold: true), CGPoint(x: right.midX, y: right.midY))
+    }
+    /// Neuf rails : ceux des pistes qui ont sonné sont allumés, le dernier est celui des effets.
+    private func drawStrip(_ t: Take, _ r: CGRect) {
+        Ink.tray.setFill(); NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5).fill()
+        let there = Set(t.stems.compactMap { $0.lastPathComponent.first?.wholeNumberValue })
+        for k in 0..<9 {
+            (there.contains(k + 1) ? Ink.orange : Ink.edge).setFill()
+            CGRect(x: r.minX + 6, y: r.minY + 5 + CGFloat(k) * 4, width: k == 8 ? 12 : r.width - 12, height: 2).fill()
+        }
     }
 
     private func bars(_ peaks: ArraySlice<Float>, _ r: CGRect, _ color: (Int) -> NSColor) {
@@ -314,7 +376,8 @@ final class TakesView: NSView, NSDraggingSource {
     private func drawTake(_ t: Take, _ r: CGRect) {
         Ink.paper.setFill()
         NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8).fill()
-        let on = playing === t, wave = CGRect(x: r.minX + 40, y: r.minY + 8, width: r.width - 52, height: 40)
+        let on = playing === t, wave = CGRect(x: r.minX + 40, y: r.minY + 8, width: r.width - (t.stems.isEmpty ? 52 : 92), height: 40)
+        if !t.stems.isEmpty { drawStrip(t, strip(r)) }
         let at = on ? (player.map { $0.duration > 0 ? $0.currentTime / $0.duration : 0 } ?? 0) : 0
         if let k = t.peaks { bars(k[...], wave) { on && Double($0) / 104 <= at ? Ink.orange : Ink.black } }
         (on ? Ink.orange : Ink.black).setFill()
