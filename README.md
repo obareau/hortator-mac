@@ -141,5 +141,5 @@ Version modifiée de Hortator, faite en décembre 2026 : le firmware est intact,
 GPL v3 (`LICENSE`), comme Hortator et [Felucca](https://github.com/hugelton/Felucca) de Leo Kuroshita, dont il est issu.
 Les autres composants sont listés dans `Sources/CHortator/upstream/LICENSING.md`.
 
-**À régler avant toute diffusion :** ce fichier réserve les droits des sons de batterie produits par `tools/gen_waves.py`
-(Hügelton Sample Pack), présents ici dans le jeu de samples PERC. La photo de la façade d'origine n'est pas reprise : la machine est redessinée.
+Les sons du jeu PERC sont libres (CC0 1.0) : l'origine et la preuve sont dans [`SONS.md`](SONS.md). La mention « all rights reserved » de `LICENSING.md` est antérieure à leur libération par l'auteur ; ce fichier est une copie, laissée telle quelle.
+La photo de la façade d'origine n'est pas reprise : la machine est redessinée.

@@ -29,7 +29,7 @@ lipo -create "$ARM" "$X86" -output "$BIN"
 echo "▸ bundle"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licences"
-cp "$HERE/LICENSE" "$HERE/Sources/CHortator/upstream/LICENSING.md" "$HERE/Sources/CHortator/upstream/LICENSES/"* "$APP/Contents/Resources/Licences/"
+cp "$HERE/LICENSE" "$HERE/SONS.md" "$HERE/Sources/CHortator/upstream/LICENSING.md" "$HERE/Sources/CHortator/upstream/LICENSES/"* "$APP/Contents/Resources/Licences/"
 cp "$BIN" "$APP/Contents/MacOS/Hortator"
 
 echo "▸ icône"
