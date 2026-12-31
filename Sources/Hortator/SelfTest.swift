@@ -662,11 +662,7 @@ enum SelfTest {
         let audio = Audio(), midi = MIDI()
         midi.choice = .none; midi.mode = 0; midi.target = .none
         audio.start(); midi.start(); wait(0.5)
-        for i in 0..<MIDIGetNumberOfSources() {
-            let e = MIDIGetSource(i); var n: Unmanaged<CFString>?, u: Int32 = 0
-            MIDIObjectGetStringProperty(e, kMIDIPropertyDisplayName, &n); MIDIObjectGetIntegerProperty(e, kMIDIPropertyUniqueID, &u)
-            if n?.takeRetainedValue() as String? == "Hortator", u == 0x484F5255 { MIDIPortConnectSource(port, e, nil) }
-        }
+        MIDIPortConnectSource(port, midi.outlet, nil)       // le sien : une autre copie ouverte porte le même nom
         check("la fausse machine est dans la liste, pas nos propres ports", MIDI.destinations().contains { $0.id == id } && !(MIDI.destinations() + MIDI.sources()).contains { $0.name == "Hortator" })
         midi.target = .one(id, "Essai synthé"); wait(0.2)
         _ = synth.take(); _ = logic.take()

@@ -60,7 +60,8 @@ final class MIDI {
     var mode: Int = UserDefaults.standard.integer(forKey: "midi.vers.canaux") {
         didSet { UserDefaults.standard.set(mode, forKey: "midi.vers.canaux"); hm_out_mode(UInt32(mode)) }
     }
-    private var outPort = MIDIPortRef(), outlet = MIDIEndpointRef(), running = false
+    private var outPort = MIDIPortRef(), running = false
+    private(set) var outlet = MIDIEndpointRef()
     private var reach: Source?                              // sous lock : l'appareil branché
     private let lock = NSLock(), ended = DispatchSemaphore(value: 0)
 
