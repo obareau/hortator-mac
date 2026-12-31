@@ -12,8 +12,12 @@ final class Take {
 /// L'étagère sous la machine : la touche d'enregistrement, la prise qui s'écrit, puis les prises gardées, étiquettes de papier.
 final class TakesView: NSView, NSDraggingSource {
     static let design = CGSize(width: PanelView.design.width, height: 104)
-    private static let tile = CGSize(width: 240, height: 84), first: CGFloat = 212, gap: CGFloat = 10
+    private static let tile = CGSize(width: 240, height: 84), first: CGFloat = 292, gap: CGFloat = 10
 
+    enum Drawer { case takes, samples }
+    /// Le tiroir ouvert : les prises, ou les samples.
+    var drawer = Drawer.takes { didSet { samples.isHidden = drawer == .takes; onHint?(nil); needsDisplay = true } }
+    let samples = SamplesView(frame: .zero)
     let recorder = Recorder()
     var onHint: ((String?) -> Void)?
     /// La carte son de la machine, pour que l'écoute sorte au même endroit.
@@ -28,6 +32,15 @@ final class TakesView: NSView, NSDraggingSource {
     override init(frame: NSRect) {
         super.init(frame: frame)
         recorder.onTake = { [weak self] _ in self?.reload(); self?.scroll = 0 }
+        samples.isHidden = true
+        samples.onHint = { [weak self] in self?.onHint?($0) }
+        samples.play = { [weak self] d in
+            guard let self, let p = try? AVAudioPlayer(data: d) else { return nil }
+            p.currentDevice = self.outputUID?()
+            p.volume = self.muted ? 0 : 1
+            return p.play() ? p : nil
+        }
+        addSubview(samples)
         let t = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -39,7 +52,13 @@ final class TakesView: NSView, NSDraggingSource {
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
 
+    override func setFrameSize(_ s: NSSize) {
+        super.setFrameSize(s)
+        samples.frame = CGRect(x: Self.first * scale, y: 0, width: SamplesView.design.width * scale, height: SamplesView.design.height * scale)
+    }
+
     func tick() {
+        samples.tick()
         let was = live
         live = recorder.state
         if let p = player, !p.isPlaying { player = nil; playing = nil; needsDisplay = true }
@@ -89,6 +108,7 @@ final class TakesView: NSView, NSDraggingSource {
     }
     private let button = CGRect(x: 32, y: 14, width: 60, height: 60)
     private var shelf: CGRect { CGRect(x: Self.first, y: 0, width: Self.design.width - Self.first - PanelView.margin, height: Self.design.height) }
+    private func tab(_ d: Drawer) -> CGRect { CGRect(x: 200, y: d == .takes ? 4 : 48, width: 82, height: 40) }
     private var liveShown: Bool { live.phase == .running }
     private func box(_ i: Int) -> CGRect {
         CGRect(x: Self.first + CGFloat(i + (liveShown ? 1 : 0)) * (Self.tile.width + Self.gap) - scroll, y: 4, width: Self.tile.width, height: Self.tile.height)
@@ -97,7 +117,7 @@ final class TakesView: NSView, NSDraggingSource {
         let n = CGFloat(takes.count + (liveShown ? 1 : 0))
         scroll = max(0, min(scroll, n * (Self.tile.width + Self.gap) - Self.gap - shelf.width))
     }
-    private func hit(_ p: CGPoint) -> Take? { shelf.contains(p) ? takes.indices.first { box($0).contains(p) }.map { takes[$0] } : nil }
+    private func hit(_ p: CGPoint) -> Take? { drawer == .takes && shelf.contains(p) ? takes.indices.first { box($0).contains(p) }.map { takes[$0] } : nil }
 
     // MARK: gestes
 
@@ -105,6 +125,7 @@ final class TakesView: NSView, NSDraggingSource {
         let p = point(e)
         if e.modifierFlags.contains(.control) { return rightMouseDown(with: e) }
         dragged = false
+        for d in [Drawer.takes, .samples] where tab(d).contains(p) { drawer = d; return }
         if button.insetBy(dx: -6, dy: -6).contains(p) { recDown = true; recorder.toggle(); needsDisplay = true } else { pressed = hit(p).map { ($0, p) } }
     }
     override func mouseDragged(with e: NSEvent) {
@@ -141,6 +162,8 @@ final class TakesView: NSView, NSDraggingSource {
         let p = point(e)
         if button.insetBy(dx: -6, dy: -6).contains(p) { onHint?("ENREGISTRER (⌘R) — attend le premier son ou PLAY, puis écrit un WAV 24 bits") } else if hit(p) != nil {
             onHint?("clic : écouter · glisser : vers le Finder, Logic… · clic droit : renommer, montrer, corbeille")
+        } else if tab(.samples).contains(p) {
+            onHint?("tes propres sons, dans les jeux USR1 à USR3 de la machine")
         } else { onHint?(nil) }
     }
     override func mouseExited(with e: NSEvent) { onHint?(nil) }
@@ -204,6 +227,8 @@ final class TakesView: NSView, NSDraggingSource {
         g.saveGState()
         g.scaleBy(x: scale, y: scale)
         drawButton()
+        drawTab(.takes, "PRISES"); drawTab(.samples, "SAMPLES")
+        guard drawer == .takes else { return g.restoreGState() }
         NSBezierPath(rect: shelf).addClip()
         if liveShown { drawLive(CGRect(x: Self.first - scroll, y: 4, width: Self.tile.width, height: Self.tile.height)) }
         for (i, t) in takes.enumerated() where box(i).intersects(shelf) { drawTake(t, box(i)) }
@@ -213,6 +238,24 @@ final class TakesView: NSView, NSDraggingSource {
             Ink.center(Ink.text("Tes prises se rangeront ici : un clic pour écouter, un glisser vers Logic ou le Finder", 12, Ink.c(0xE8E4DC, 0.5)), CGPoint(x: r.midX, y: r.midY))
         }
         g.restoreGState()
+    }
+
+    private func drawTab(_ d: Drawer, _ title: String) {
+        let r = tab(d), on = drawer == d, p = NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6)
+        (on ? Ink.paper : Ink.cap).setFill(); p.fill()
+        if !on { Ink.edge.setStroke(); p.lineWidth = 1; p.stroke() } else { Ink.orange.setFill(); CGRect(x: r.minX + 10, y: r.maxY - 8, width: r.width - 20, height: 3).fill() }
+        Ink.center(Ink.text(title, 11, on ? Ink.black : Ink.paper, bold: true), CGPoint(x: r.midX, y: r.midY - (on ? 3 : 0)))
+    }
+
+    // MARK: un dépôt de fichiers, venu de toute la fenêtre
+
+    func dragMoved(_ window: CGPoint, mine: Bool) -> Bool {
+        let q = convert(window, from: nil), p = CGPoint(x: q.x / scale, y: q.y / scale)
+        // une prise qu'on déplace n'ouvre le tiroir qu'en passant sur son onglet
+        if drawer == .takes, !mine || tab(.samples).contains(p) { drawer = .samples }
+        guard drawer == .samples else { return false }
+        samples.dragMoved(CGPoint(x: p.x - Self.first, y: p.y))
+        return true
     }
 
     static func clock(_ s: Double) -> String { String(format: "%d:%04.1f", Int(s) / 60, floor(s.truncatingRemainder(dividingBy: 60) * 10) / 10) }
@@ -278,6 +321,7 @@ final class Desk: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         addSubview(machine); addSubview(shelf)
+        registerForDraggedTypes([.fileURL])
         shelf.onHint = { [weak self] h in self?.machine.guestHint = h }
         place()
     }
@@ -292,4 +336,21 @@ final class Desk: NSView {
         machine.needsDisplay = true; shelf.needsDisplay = true
     }
     override func draw(_ r: NSRect) { Ink.black.setFill(); r.fill() }
+
+    private func files(_ i: NSDraggingInfo) -> [URL] {
+        let u = i.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return u.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+    override func draggingEntered(_ i: NSDraggingInfo) -> NSDragOperation { draggingUpdated(i) }
+    override func draggingUpdated(_ i: NSDraggingInfo) -> NSDragOperation {
+        shelf.dragMoved(i.draggingLocation, mine: i.draggingSource as? TakesView === shelf) && !shelf.samples.bank.busy ? .copy : []
+    }
+    override func draggingExited(_ i: NSDraggingInfo?) { shelf.samples.dragEnded() }
+    override func draggingEnded(_ i: NSDraggingInfo) { shelf.samples.dragEnded() }
+    override func performDragOperation(_ i: NSDraggingInfo) -> Bool {
+        let u = files(i)
+        guard !u.isEmpty, shelf.drawer == .samples else { return false }
+        shelf.samples.drop(u)
+        return true
+    }
 }

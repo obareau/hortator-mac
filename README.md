@@ -32,6 +32,17 @@ Elle attend le premier son ou PLAY : la prise commence net, sans blanc à couper
 Les prises se rangent à côté : un clic les écoute, un glisser les envoie dans Logic ou le Finder, un clic droit les renomme ou les met à la corbeille.
 Le son est pris à la sortie de la machine, donc après son bouton MASTER. Quitter en pleine prise la garde.
 
+## Ses propres samples
+
+L'onglet **SAMPLES**, sous la machine, ouvre les trois jeux USR1 à USR3 du firmware, de 16 sons chacun.
+Glisser des fichiers (WAV, AIFF, MP3, M4A…) n'importe où sur la fenêtre les ajoute au jeu affiché ; sur une cartouche, à ce jeu-là ; un seul fichier sur une case pleine la remplace. Une prise se glisse aussi, en passant par l'onglet.
+
+- **Clic** : écouter le son tel que la machine le joue. **Double-clic** : le mettre sur la piste choisie. **Clic droit** : renommer, déplacer, alléger, retirer. **⌘Z** annule.
+- Chaque son est passé en mono, ses silences coupés, son volume poussé au maximum, puis codé en 4 bits comme sur la machine.
+- La place est celle du FM-1 : 80 Ko pour USR1, 48 Ko pour USR2 et USR3, soit environ 3,6 s et 2,2 s en pleine qualité. Un lot trop gros est ramené à 32, 22, 16 ou 11 kHz ; déposer les sons d'un même kit ensemble les répartit au mieux.
+
+Les jeux sont communs aux quatre projets. Sur la machine : modèle SAMPL, SET sur USR1 à USR3, puis SLOT.
+
 ## MIDI
 
 Le bandeau **MIDI** de la façade (ou le menu MIDI) choisit l'entrée : toutes, une seule, ou aucune. Son voyant s'allume à chaque message reçu.
@@ -43,7 +54,7 @@ Les autres apps peuvent aussi envoyer au port virtuel « Hortator », toujours o
 
 ## Pas encore là
 
-Sortie MIDI, prises piste par piste, import de samples, projets en fichiers séparés, Bluetooth et audio USB de la vraie machine.
+Sortie MIDI, prises piste par piste, découpe d'une boucle en tranches, projets en fichiers séparés, Bluetooth et audio USB de la vraie machine.
 
 ## Construire
 
@@ -51,7 +62,7 @@ Sortie MIDI, prises piste par piste, import de samples, projets en fichiers sép
 bash build_app.sh --install
 ```
 
-Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon.
+Les Command Line Tools suffisent. Vérification sans fenêtre ni son : `build/Hortator.app/Contents/MacOS/Hortator --selftest` ; `--selftest-sorties` ouvre chaque carte son, en muet ; `--selftest-midi` fait un aller-retour par CoreMIDI, en muet ; `--selftest-prises` compare une prise à la sortie, échantillon par échantillon ; `--selftest-samples` importe des sons fabriqués et les fait jouer par le firmware.
 Essai muet : `HORTATOR_MUTE=1` ; autre dossier de mémoire : `HORTATOR_SUPPORT=<dossier>`.
 
 - `Sources/CHortator/upstream/` : copie non modifiée du firmware (voir `ORIGINE.txt`) et ses tables générées. Pour changer de version : `bash scripts/maj_amont.sh drum-vX.Y.Z`.

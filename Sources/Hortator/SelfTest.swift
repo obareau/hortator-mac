@@ -187,6 +187,106 @@ enum SelfTest {
     }
     private static func takesOnDisk() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: Recorder.folder.path)) ?? []).count }
 
+    /// Des sons fabriqués, importés comme par un dépôt, puis joués par le vrai firmware. HORTATOR_DUMP : garde l'image et ses sources.
+    static func samples(keep: Bool = false) -> Int32 {
+        var fails: Int32 = 0
+        func check(_ what: String, _ ok: Bool) { print(ok ? "ok   " : "RATÉ ", what); if !ok { fails += 1 } }
+        let box = FileManager.default.temporaryDirectory.appendingPathComponent("hortator-" + UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: box, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: box) }
+        func file(_ name: String, _ hz: Double, _ seconds: Double, channels: AVAudioChannelCount = 1, _ f: (Double) -> Double) -> URL {
+            let u = box.appendingPathComponent(name + ".wav"), format = AVAudioFormat(standardFormatWithSampleRate: hz, channels: channels)!
+            let b = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(hz * seconds))!
+            b.frameLength = b.frameCapacity
+            for c in 0..<Int(channels) { for i in 0..<Int(b.frameLength) { b.floatChannelData![c][i] = Float(f(Double(i) / hz)) } }
+            try! AVAudioFile(forWriting: u, settings: format.settings).write(from: b)
+            return u
+        }
+        /// fait tourner la machine pendant que l'app attend
+        func pump(_ until: () -> Bool) {
+            let end = Date(timeIntervalSinceNow: 20)
+            while !until(), Date() < end { _ = play(0.03); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005)) }
+        }
+        let noise = { (t: Double) in Double.random(in: -0.4...0.4) * exp(-t * 12) }
+        hm_boot(nil); _ = play(0.5)
+        let bank = SampleBank()
+        bank.load()
+        check("les trois jeux sont vides au départ", bank.sets.allSatisfy(\.isEmpty))
+        func add(_ u: [URL], _ k: Int, at: Int? = nil) -> (Int, [String]) {
+            var r: (Int, [String])?
+            bank.add(u, to: k, at: at) { r = ($0, $1) }
+            pump { r != nil }
+            return r ?? (-1, ["rien"])
+        }
+        // du silence devant, en stéréo à 48 kHz : coupé, mélangé, ramené à 44,1 kHz
+        let tone = file("Été 440 long", 48_000, 0.6, channels: 2) { t in t < 0.1 ? 0 : 0.5 * sin(2 * .pi * 441 * (t - 0.1)) }
+        check("un son entre", add([tone], 0) == (1, []))
+        let one = bank.sets[0].first
+        check("nom, durée et fréquence : \(one?.name ?? "?") \(one?.seconds ?? 0) s", one?.name == "ETE 440" && abs((one?.seconds ?? 0) - 0.5) < 0.01 && one?.hz == 44_100)
+        check("quatre sons à la suite", add([file("kick", 44_100, 0.4) { t in sin(2 * .pi * 50 * t) * exp(-t * 8) }, file("snare", 44_100, 0.3, noise), file("hat", 44_100, 0.1, noise), file("clap", 32_000, 0.3, noise)], 0) == (4, []))
+        check("5 sons dans l'ordre", bank.sets[0].map(\.name) == ["ETE 440", "KICK", "SNARE", "HAT", "CLAP"])
+        var raw = [UInt8](repeating: 0, count: Int(HM_SAMPLE))
+        hm_sample_read(0, &raw)
+        check("relu dans la mémoire : identique", SampleSet.parse(raw) == bank.sets[0])
+        if let d = ProcessInfo.processInfo.environment["HORTATOR_DUMP"] {
+            let list = bank.sets[0].map { ["name": $0.name, "rate": Int($0.rate), "n": $0.count, "pcm": ADPCM.decode($0.data, $0.count).pcm.map(Int.init), "data": $0.data.map(Int.init)] as [String: Any] }
+            try? JSONSerialization.data(withJSONObject: ["slots": list, "image": SampleSet.image(bank.sets[0], name: "USR1").map(Int.init)] as [String: Any]).write(to: URL(fileURLWithPath: d))
+        }
+        if keep { return 0 }
+
+        // la machine le joue : la piste choisie passe en SAMPLE, sa touche fait entendre 441 Hz
+        tap(HB_HOME); _ = play(0.5)
+        func hit() -> [Float] {
+            var out: [Float] = [], l = [Float](repeating: 0, count: 512), r = l
+            hm_key(0, true)
+            for _ in 0..<34 { hm_render(&l, &r, 512, 0); out += l }
+            hm_key(0, false); _ = play(1.5)
+            return out
+        }
+        hm_sample_assign(0, 0); _ = play(0.1)
+        let a = hit(), body = Array(a[4_000..<16_000])
+        let turns = zip(body, body.dropFirst()).filter { $0 < 0 && $1 >= 0 }.count
+        check("la piste joue le son importé : \(turns) périodes, 120 attendues", abs(turns - 120) <= 1)
+        hm_sample_assign(0, 1); _ = play(0.1)
+        let low = Array(hit()[2_000..<10_000]), slow = zip(low, low.dropFirst()).filter { $0 < 0 && $1 >= 0 }.count
+        check("une autre case, un autre son : \(slow) périodes, 9 attendues", abs(slow - 9) <= 1)
+        check("le projet est à enregistrer", hm_state().unsaved & 1 == 1)
+        hm_save(); _ = play(4)
+
+        // en pleine lecture, pendant que la piste joue ce jeu
+        tap(HB_PLAY); _ = play(0.5)
+        check("remplacer pendant la lecture", add([tone], 0, at: 1) == (1, []) && bank.sets[0].count == 5 && bank.sets[0][1].name == "ETE 440" && hm_state().playing && play(2) > 0.01)
+        bank.undo(); pump { !bank.busy }
+        check("annuler rend le jeu d'avant", bank.sets[0].map(\.name) == ["ETE 440", "KICK", "SNARE", "HAT", "CLAP"])
+        tap(HB_PLAY); _ = play(0.5)
+
+        // la place : un lot trop gros en pleine qualité est allégé, le trop long et le trop nombreux sont refusés
+        let big = (1...16).map { i in file("coup \(i)", 44_100, 0.35) { t in sin(2 * .pi * 80 * Double(i) * t) } }
+        check("16 sons de 0,35 s dans USR2, allégés", add(big, 1) == (16, []) && bank.sets[1].count == 16 && bank.sets[1][0].hz < 23_000)
+        check("le 17e est refusé", { let r = add([tone], 1); return r.0 == 0 && r.1.count == 1 }())
+        check("40 s : refusé", { let r = add([file("long", 22_050, 40, { sin($0 * 900) })], 2); return r.0 == 0 && r.1.count == 1 }())
+        let text = box.appendingPathComponent("note.wav")
+        try? "bonjour".write(to: text, atomically: true, encoding: .utf8)
+        check("un faux WAV est refusé, le bon passe", { let r = add([text, tone], 2); return r.0 == 1 && r.1.count == 1 }())
+        var emptied = false
+        bank.put(2, []) { emptied = $0 == nil }
+        pump { !bank.busy }
+        check("vider un jeu", emptied && bank.sets[2].isEmpty)
+
+        var flash = [UInt8](repeating: 0, count: Int(HM_FLASH))
+        _ = play(0.5)
+        check("la mémoire est à écrire", hm_take_flash(&flash))
+        hm_boot(flash); _ = play(0.5)
+        let again = SampleBank()
+        again.load()
+        check("rallumage : les jeux sont là", again.sets == bank.sets)
+        tap(HB_HOME); _ = play(0.5)
+        let b = Array(hit()[2_000..<10_000]), back = zip(b, b.dropFirst()).filter { $0 < 0 && $1 >= 0 }.count
+        check("rallumage : la piste joue toujours son sample (\(back))", abs(back - 9) <= 1)
+        print(fails == 0 ? "tout est bon" : "\(fails) échec(s)")
+        return fails
+    }
+
     /// Un vrai aller-retour par CoreMIDI, avec le son en marche (muet) : notes, horloge, MIDI LEARN.
     static func midi() -> Int32 {
         setenv("HORTATOR_MUTE", "1", 1)
@@ -274,12 +374,14 @@ enum SelfTest {
 
     static func snapshot(_ path: String) -> Int32 {
         hm_boot(nil)
+        if ProcessInfo.processInfo.environment["HORTATOR_DEMO"] != nil { _ = samples(keep: true) }
         let desk = Desk(frame: CGRect(origin: .zero, size: Desk.design)), v = desk.machine
         let w = NSWindow(contentRect: desk.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         w.contentView = desk
         v.output = "Haut-parleurs du Mac"; v.input = "Toutes les entrées"
         _ = play(0.5); tap(HB_PLAY); _ = play(2.3)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))   // les ondes des prises se lisent à part
+        if CommandLine.arguments.contains("--samples") { desk.shelf.drawer = .samples }
         _ = play(0.5)
         v.tick()
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(desk.bounds.width) * 2, pixelsHigh: Int(desk.bounds.height) * 2, bitsPerSample: 8,

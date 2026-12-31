@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AppKit
+import UniformTypeIdentifiers
 import CHortator
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
@@ -178,6 +179,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func saveProject() { hm_save() }              // en lecture, la machine répond STOP TO SAVE
     @objc func record() { shelf.recorder.toggle() }
+    @objc func undo() { shelf.samples.bank.undo() }
+    @objc func addSamples() {
+        let p = NSOpenPanel()
+        p.allowsMultipleSelection = true; p.allowedContentTypes = [.audio]
+        p.message = "Des sons courts, pour le jeu USR\(shelf.samples.set + 1)"
+        shelf.drawer = .samples
+        if p.runModal() == .OK { shelf.samples.drop(p.urls) }
+    }
     @objc func revealTakes() {
         try? FileManager.default.createDirectory(at: Recorder.folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(Recorder.folder)
@@ -192,6 +201,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func validateMenuItem(_ i: NSMenuItem) -> Bool {
         if i.action == #selector(toggleLegends) { i.state = view.showLegends ? .on : .off }
         if i.action == #selector(record) { i.title = shelf.recorder.state.phase == .idle ? "Enregistrer une prise" : "Arrêter la prise" }
+        if i.action == #selector(undo) { return shelf.samples.bank.canUndo }
+        if i.action == #selector(addSamples) { return !shelf.samples.bank.busy }
         if i.action == #selector(saveProject) { return hm_state().loaded >= 0 }
         return true
     }
@@ -214,6 +225,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = sub("Machine", [item("Enregistrer le projet", #selector(saveProject), "s"), .separator(),
                             item("Enregistrer une prise", #selector(record), "r"),
                             item("Ouvrir le dossier des prises", #selector(revealTakes)), .separator(),
+                            item("Ajouter des samples…", #selector(addSamples), "o"),
+                            item("Annuler le changement de samples", #selector(undo), "z"), .separator(),
                             item("Repères du clavier", #selector(toggleLegends), "k"),
                             item("Montrer le fichier mémoire", #selector(revealMemory))])
         sub("MIDI", []).delegate = target

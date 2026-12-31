@@ -25,10 +25,13 @@ const char *eng_version(void);
 int eng_midi_room(void);
 void eng_midi(uint32_t pkt, uint32_t age);
 void eng_clock(int on);
-uint32_t eng_clock_source(void), eng_bpm(void);
+uint32_t eng_clock_source(void), eng_bpm(void), eng_track(void);
+void eng_sample_silence(uint32_t k);
+int eng_sample_write(uint32_t k, const uint8_t *img, uint32_t n);
+void eng_sample_assign(uint32_t k, uint32_t slot);
 
 /* ---- la file des gestes : plusieurs fils écrivent (sous verrou), le fil audio lit */
-enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD };
+enum { EV_BTN, EV_KEY, EV_ENC, EV_MASTER, EV_SAVE, EV_MIDI, EV_CLOCK, EV_RECORD, EV_SAMPLE, EV_ASSIGN };
 typedef struct { uint32_t kind, id; int32_t value; uint64_t time; } event_t;
 #define EVENTS 1024u
 static event_t ev[EVENTS];
@@ -133,6 +136,38 @@ uint32_t hm_record_read(float *out, uint32_t frames)
     return n;
 }
 
+/* ---- les samples : l'image attend ici ; le fil audio fait taire le jeu, laisse passer deux demi-blocs, puis écrit */
+static uint8_t smp_image[HM_SAMPLE];
+static uint32_t smp_k, smp_n, smp_wait;         /* smp_wait : fil audio */
+static _Atomic int smp_result = 1;
+static os_unfair_lock smp_lock = OS_UNFAIR_LOCK_INIT;
+
+bool hm_sample_write(uint32_t k, const uint8_t *image, uint32_t n)
+{
+    os_unfair_lock_lock(&smp_lock);
+    bool ok = k < 3u && n <= HM_SAMPLE && atomic_load_explicit(&smp_result, memory_order_acquire) != 0;
+    if (ok) {
+        smp_k = k;
+        smp_n = n;
+        if (n)
+            memcpy(smp_image, image, n);
+        atomic_store_explicit(&smp_result, 0, memory_order_release);
+        push(EV_SAMPLE, k, 0);
+    }
+    os_unfair_lock_unlock(&smp_lock);
+    return ok;
+}
+int hm_sample_result(void) { return atomic_load_explicit(&smp_result, memory_order_acquire); }
+void hm_sample_assign(uint32_t k, uint32_t slot) { if (k < 3u && slot < 16u) push(EV_ASSIGN, k, (int32_t)slot); }
+static void sample_step(uint32_t n)
+{
+    if (!smp_wait)
+        return;
+    smp_wait = smp_wait > n ? smp_wait - n : 0;
+    if (!smp_wait)
+        atomic_store_explicit(&smp_result, eng_sample_write(smp_k, smp_image, smp_n) ? 1 : -1, memory_order_release);
+}
+
 static void take_events(uint32_t done)
 {
     uint32_t r = atomic_load_explicit(&ev_r, memory_order_relaxed), w = atomic_load_explicit(&ev_w, memory_order_acquire);
@@ -155,6 +190,8 @@ static void take_events(uint32_t done)
             rec = e.value ? REC_ARMED : REC_OFF;
             atomic_store_explicit(&rec_done, e.id, memory_order_release);
             break;
+        case EV_SAMPLE: eng_sample_silence(e.id); smp_wait = 1024; break;
+        case EV_ASSIGN: eng_sample_assign(e.id, (uint32_t)e.value); break;
         case EV_CLOCK: eng_clock(e.value); break;
         }
     }
@@ -208,7 +245,7 @@ static void publish(void)       /* sous out_lock */
         unsaved_in = 16;
     }
     unsaved_in--;
-    out = (hm_state_t){sim_leds(), sim_key_leds(), unsaved, eng_loaded(), frame_no, sim_playing() != 0, eng_clock_source(), eng_bpm(), 0};
+    out = (hm_state_t){sim_leds(), sim_key_leds(), unsaved, eng_loaded(), frame_no, sim_playing() != 0, eng_clock_source(), eng_bpm(), eng_track(), 0};
 }
 
 void hm_boot(const uint8_t *flash)
@@ -240,6 +277,7 @@ void hm_render(float *left, float *right, uint32_t frames, uint64_t host_time)
         fresh_frame |= sim_render(n) != 0;
         a = sim_audio();
         rec_block(a, n);
+        sample_step(n);
         for (i = 0; i < n; i++) {
             float l = a[2u * i], r = a[2u * i + 1u];
             left[i] = l;
@@ -286,6 +324,12 @@ void hm_take_peaks(float *l, float *r)
     *l = peak_l;
     *r = peak_r;
     peak_l = peak_r = 0;
+    os_unfair_lock_unlock(&out_lock);
+}
+void hm_sample_read(uint32_t k, uint8_t *image)
+{
+    os_unfair_lock_lock(&out_lock);
+    memcpy(image, out_flash + 0xA0000u + (k % 3u) * HM_SAMPLE, HM_SAMPLE);
     os_unfair_lock_unlock(&out_lock);
 }
 bool hm_take_flash(uint8_t *flash)

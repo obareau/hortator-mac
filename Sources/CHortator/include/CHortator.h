@@ -5,7 +5,7 @@
 
 /* Le firmware tourne dans le fil audio (hm_render). Le reste de l'app lui parle par une file, et lit des copies. */
 
-enum { HM_LCD = 240, HM_FLASH = 0x100000 };
+enum { HM_LCD = 240, HM_FLASH = 0x100000, HM_SAMPLE = 0x14000 };
 
 /* L'ordre des boutons et encodeurs est celui de panel.c. */
 enum { HB_FX, HB_SCL, HB_ENV, HB_LFO, HB_EDIT, HB_GLO, HB_HOME, HB_SAVE, HB_ARP, HB_SEQ, HB_PLAY, HB_REC, HB_OCTDN, HB_OCTUP };
@@ -19,6 +19,7 @@ typedef struct {
     bool playing;
     uint32_t clock;             /* 0 : son propre tempo ; 1 : suit l'horloge MIDI du Mac */
     uint32_t bpm;
+    uint32_t track;             /* la piste choisie, 0..7 */
     uint32_t midi_seen;         /* messages MIDI reçus depuis l'ouverture (hors horloge) */
 } hm_state_t;
 
@@ -39,6 +40,12 @@ uint32_t hm_record(bool on);            /* armer (attend le premier son ou PLAY)
 uint32_t hm_record_done(void);          /* le dernier ordre exécuté par le fil audio */
 uint32_t hm_record_read(float *stereo, uint32_t frames);        /* un seul lecteur */
 uint32_t hm_record_lost(void);          /* trames perdues depuis l'armement, faute de lecteur */
+
+/* Les jeux de samples USR1..3 (k 0..2), images identiques à celles de la flash. */
+bool hm_sample_write(uint32_t k, const uint8_t *image, uint32_t n);     /* n 0 : vider ; faux : une écriture est déjà en cours */
+int hm_sample_result(void);             /* 0 en cours, 1 fait, -1 refusé par la machine */
+void hm_sample_read(uint32_t k, uint8_t *image);        /* HM_SAMPLE octets */
+void hm_sample_assign(uint32_t k, uint32_t slot);       /* sur la piste choisie */
 
 hm_state_t hm_state(void);
 void hm_screen(uint16_t *rgb565);       /* 240 x 240 */
